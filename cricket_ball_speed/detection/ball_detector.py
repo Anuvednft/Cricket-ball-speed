@@ -7,6 +7,7 @@ and cross-tile duplicate merging.
 
 from typing import List, Optional, Dict, Any, Tuple, Callable
 import os
+import time
 import logging
 import cv2
 import numpy as np
@@ -75,7 +76,10 @@ class BallDetector:
         self.last_raw_candidates: List[BallObservation] = []
         self._injected_detections: Dict[int, List[BallObservation]] = {}
 
-        # Tiled engine with pitch corridor optimization
+        # Per-frame diagnostics of the most recent detect() call (logging only)
+        self.last_diagnostics: Dict[str, Any] = {}
+
+        # Full-frame overlapping tiled engine: native-resolution tiles covering the whole image
         self.tiled_engine = TiledInferenceEngine(
             tile_width=self.tile_w,
             tile_height=self.tile_h,
@@ -84,10 +88,11 @@ class BallDetector:
             upscale_factor=self.upscale_factor,
             nms_iou_threshold=self.nms_iou,
             min_confidence=self.min_candidate_conf,
-            use_pitch_corridor=True
+            use_pitch_corridor=False
         )
 
         self._load_model()
+        self._log_model_status()
 
     def _load_model(self):
         """Loads YOLO model via Ultralytics or Torch checkpoint, resolving class mappings."""
@@ -130,6 +135,52 @@ class BallDetector:
         self.all_classes = resolution.all_model_classes
         logger.info(f"BallDetector configured with target class IDs: {self.target_classes}")
 
+    def _log_model_status(self):
+        """Logs whether real inference is active. Reporting only; does not alter behaviour."""
+        if self._framework == "ultralytics" and self._model is not None:
+            logger.info(
+                f"BALL_DIAG model=ACTIVE framework=ultralytics path={self.model_path} "
+                f"classes={self.all_classes} target_ids={self.target_classes} device={self.device} "
+                f"imgsz={self.input_size} tiling={self.use_tiling} tile={self.tile_w}x{self.tile_h} "
+                f"overlap={self.tile_overlap:.2f} conf={self.min_candidate_conf:.2f} nms_iou={self.nms_iou:.2f}"
+            )
+        elif self._framework != "mock":
+            logger.warning(
+                f"BALL_DIAG model=NOT_ACTIVE framework={self._framework} path={self.model_path}. "
+                f"No ball detections will be produced."
+            )
+
+    def _record_diagnostics(
+        self,
+        frame_idx: int,
+        frame_w: int,
+        frame_h: int,
+        tile_count: int,
+        raw: List[BallObservation],
+        merged: List[BallObservation],
+        inference_sec: float
+    ):
+        """Stores and logs one summary line per processed frame."""
+        boxes = [
+            f"{o.width:.1f}x{o.height:.1f}@({o.center[0]:.0f},{o.center[1]:.0f}) conf={o.confidence:.3f}"
+            for o in merged
+        ]
+        self.last_diagnostics = {
+            "frame_index": frame_idx,
+            "frame_size": (frame_w, frame_h),
+            "tile_count": tile_count,
+            "raw_detections": len(raw),
+            "merged_detections": len(merged),
+            "boxes": boxes,
+            "inference_ms": inference_sec * 1000.0,
+        }
+        # Only the 5 strongest boxes are printed to keep the log small
+        logger.info(
+            f"BALL_DIAG frame={frame_idx} size={frame_w}x{frame_h} tiles={tile_count} "
+            f"raw={len(raw)} merged={len(merged)} infer_ms={inference_sec * 1000.0:.0f} "
+            f"boxes=[{'; '.join(boxes[:5])}]"
+        )
+
     def inject_detections(self, frame_idx: int, candidates: List[BallObservation]):
         """Allows injecting synthetic or ground-truth detections for automated tests."""
         self._injected_detections[frame_idx] = candidates
@@ -171,8 +222,8 @@ class BallDetector:
         """
         Runs complete ball detection on a frame:
         1. Checks for injected synthetic detections (testing).
-        2. Full-frame inference.
-        3. Overlapping tiled inference (with optional upscaling).
+        2. Overlapping tiled inference over the whole frame when it is larger than one tile.
+        3. Otherwise a single full-frame inference.
         4. Coordinate restoration to original video pixel space.
         5. Preserves all raw detections.
         6. Merges overlapping duplicate detections via global NMS.
@@ -187,9 +238,12 @@ class BallDetector:
         h, w = frame_bgr.shape[:2]
         raw_candidates: List[BallObservation] = []
 
-        # Overlapping pitch corridor tiled inference (targeted for cricket pitch corridor)
-        # When tiling is active, corridor tiles cover the pitch, avoiding redundant full-frame inference.
+        # Overlapping tiled inference over the whole frame at native resolution.
+        # When tiling is active the tiles cover every pixel, so no separate full-frame pass is run.
+        tile_count = 0
+        start_time = time.perf_counter()
         if self.use_tiling and (w > self.tile_w or h > self.tile_h):
+            tile_count = len(self.tiled_engine.get_tiles(w, h))
             _, tile_raw = self.tiled_engine.process_tiled_frame(
                 frame_bgr=frame_bgr,
                 frame_idx=frame_idx,
@@ -215,12 +269,18 @@ class BallDetector:
                 )
                 raw_candidates.append(obs)
 
+        inference_sec = time.perf_counter() - start_time
+
         # Store all raw candidates for audit trail before deduplication
         self.last_raw_candidates = list(raw_candidates)
 
         # 3. Merge duplicate detections across full-frame and overlapping tiles
         if len(raw_candidates) > 1:
             merged_candidates = merge_candidate_observations(raw_candidates, iou_threshold=self.nms_iou)
-            return merged_candidates
+        else:
+            merged_candidates = raw_candidates
 
-        return raw_candidates
+        self._record_diagnostics(
+            frame_idx, w, h, tile_count, raw_candidates, merged_candidates, inference_sec
+        )
+        return merged_candidates
