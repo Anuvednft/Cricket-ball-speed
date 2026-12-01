@@ -123,7 +123,8 @@ def generate_final_video(
     freeze_last_frame_seconds: float = 1.5,
     custom_timestamp_str: Optional[str] = None,
     release_frame_index: Optional[int] = None,
-    show_delay_after_release_sec: float = 1.0
+    show_delay_after_release_sec: float = 1.0,
+    speed_label: Optional[str] = None
 ) -> str:
     """
     Renders the broadcast final video showing ONLY bowling speed and date/time.
@@ -188,7 +189,9 @@ def generate_final_video(
                 speed_kmh = getattr(release_speed, "speed_km_h", None)
 
         if speed_kmh is not None and speed_kmh > 0.0:
-            speed_str = f"{speed_kmh:.1f} km/h"
+            speed_str = f"{speed_kmh:.1f} km/h" + (" (EST)" if status_text == "ESTIMATED" else "")
+            if speed_label and speed_label.startswith("Early-flight"):
+                speed_str = f"{speed_kmh:.1f} km/h (EST, early flight)"
         else:
             speed_str = "NOT MEASURED"
 

@@ -86,10 +86,46 @@ def _read_report(path: Optional[str]) -> Dict[str, Any]:
     }
 
 
-def _legacy_output(stem: str) -> str:
-    """The H.264 copy of an older result video when it exists (browsers cannot play the original)."""
-    converted = os.path.join(RESULTS_DIR, f"{stem}_final_h264.mp4")
-    return converted if os.path.isfile(converted) else os.path.join(RESULTS_DIR, f"{stem}_final.mp4")
+TASKS_DIR = os.path.join(ROOT_DIR, "storage", "tasks")
+
+
+def _run_completed(run_dir: str) -> bool:
+    """A web run counts once its task says completed. Folders without a task record (command line)
+    count when the report exists."""
+    task = os.path.join(TASKS_DIR, f"{os.path.basename(run_dir)}.json")
+    if not os.path.isfile(task):
+        return True
+    try:
+        with open(task, "r", encoding="utf-8") as f:
+            return json.load(f).get("status") == "completed"
+    except (OSError, ValueError):
+        return False
+
+
+def _selected_run(stem: str, run_id: Optional[str] = None) -> Dict[str, Optional[str]]:
+    """
+    One completed run for an input, with its report and video taken from that same run:
+    the newest completed run (or the requested one), else the old flat result location.
+    """
+    reports = glob.glob(os.path.join(RESULTS_DIR, "runs", run_id or "*", f"{stem}_report.json"))
+    done = [r for r in reports if _run_completed(os.path.dirname(r))]
+    if done:
+        report = max(done, key=os.path.getmtime)
+        folder = os.path.dirname(report)
+        video = os.path.join(folder, f"{stem}_final.mp4")
+        return {"run_id": os.path.basename(folder), "report": report,
+                "video": video if os.path.isfile(video) else None}
+    if run_id:
+        return {"run_id": run_id, "report": None, "video": None}
+    report = os.path.join(RESULTS_DIR, f"{stem}_report.json")
+    # The H.264 copy of an older result video when it exists (browsers cannot play the original)
+    for name in (f"{stem}_final_h264.mp4", f"{stem}_final.mp4"):
+        video = os.path.join(RESULTS_DIR, name)
+        if os.path.isfile(video):
+            break
+    else:
+        video = None
+    return {"run_id": None, "report": report if os.path.isfile(report) else None, "video": video}
 
 
 def _app_videos() -> List[Dict[str, Any]]:
@@ -102,8 +138,11 @@ def _app_videos() -> List[Dict[str, Any]]:
             continue
         request_id = job.get("request_id", "")
         player_id = job.get("player_id", "")
-        reports = glob.glob(os.path.join(RESULTS_DIR, player_id, request_id, "*_report.json"))
-        report = _read_report(reports[0]) if reports else {}
+        report_path = job.get("report_path")
+        if not report_path:  # jobs finished before the path was recorded
+            reports = glob.glob(os.path.join(RESULTS_DIR, player_id, request_id, "*_report.json"))
+            report_path = reports[0] if reports else None
+        report = _read_report(report_path)
         speed = (job.get("speed") or {}).get("release_kmh")
         videos.append({
             "key": request_id,
@@ -125,9 +164,11 @@ def _legacy_videos() -> List[Dict[str, Any]]:
         stem, ext = os.path.splitext(os.path.basename(path))
         if ext.lower() not in VIDEO_TYPES or os.path.getsize(path) < 10_000:
             continue
-        report = _read_report(os.path.join(RESULTS_DIR, f"{stem}_report.json"))
+        run = _selected_run(stem)
+        report = _read_report(run["report"])
         videos.append({
-            "key": stem,
+            # The key names the selected run, so a later link serves the video of that same run
+            "key": f"{stem}.{run['run_id']}" if run["run_id"] else stem,
             "player_id": None,
             "uploaded_at": datetime.fromtimestamp(os.path.getmtime(path), timezone.utc).isoformat(),
             "status": "COMPLETED" if report else "NO RESULT",
@@ -135,7 +176,7 @@ def _legacy_videos() -> List[Dict[str, Any]]:
             "speed_type": report.get("speed_type"),
             "placeholder": report.get("placeholder", False),
             "message": None,
-            "files": {"input": path, "output": _legacy_output(stem)},
+            "files": {"input": path, "output": run["video"]},
         })
     return videos
 
@@ -199,11 +240,12 @@ def video_file(key: str, kind: str, exp: int, sig: str):
         for video in _app_videos():
             if video["key"] == key:
                 path = video["files"].get(kind)
-    elif re.fullmatch(LEGACY_PREFIX + r"[A-Za-z0-9_-]+", key):
+    elif re.fullmatch(LEGACY_PREFIX + r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)?", key):
+        stem, _, run_id = key.partition(".")
         if kind == "output":
-            path = _legacy_output(key)
+            path = _selected_run(stem, run_id or None)["video"]
         else:
-            matches = glob.glob(os.path.join(UPLOADS_DIR, f"{key}.*"))
+            matches = glob.glob(os.path.join(UPLOADS_DIR, f"{stem}.*"))
             path = matches[0] if matches else None
     if not path or not os.path.isfile(path):
         return _error(404, "Video not found.")

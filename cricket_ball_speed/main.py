@@ -4,10 +4,12 @@ Production-grade 3D cricket bowling speed estimation and quality control pipelin
 """
 
 import argparse
+import copy
 import os
+import uuid
 import sys
 import logging
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, List, Tuple
 import yaml
 import cv2
 import numpy as np
@@ -23,6 +25,7 @@ if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
 from video.video_loader import VideoLoader
+from video.delivery_window import DeliveryWindow, DeliveryWindowConfig, locate_delivery
 from calibration.world_coordinates import WorldPitchGeometry
 from calibration.camera_calibration import CameraCalibrator
 from calibration.calibration_validator import CalibrationValidator
@@ -39,10 +42,17 @@ from detection.stumps_detector import StumpsDetector
 from detection.detection_manager import DetectionManager
 from detection.model_validator import ModelValidator
 from detection.detection_visualizer import DetectionVisualizer
-from ball_processing.bbox_refinement import BoundingBoxRefiner
 from ball_processing.observation_quality import ObservationQualityAssessor
-from ball_processing.outlier_rejection import OutlierRejector
+from ball_processing.candidate_filter import GeometricCandidateFilter, StaticBackgroundFilter
 from filtering.prediction_manager import PredictionManager
+from filtering.delivery_track import DeliveryTrackConfig, select_delivery_track
+from filtering.guided_search import extend_track
+from ball_processing.candidate_filter import STATIC_BACKGROUND
+from calibration.stump_pair_calibration import (
+    calibrate_from_video, camera_implausibility, calibration_assumptions, wicket_perturbation,
+)
+from output.speed_labels import DETECTED_RELEASE, EARLY_FLIGHT, speed_label
+from speed.bounce_speed import estimate_bounce_speed
 from release.release_detector import ReleaseDetector, ReleaseEvent
 from release.release_validator import ReleaseValidator
 from reconstruction.trajectory_fitting import TrajectoryFitter, TrajectoryFitResult
@@ -52,7 +62,6 @@ from speed.framewise_speed import FramewiseSpeedCalculator, FramewiseSpeedReport
 from speed.speed_validator import SpeedValidator
 from speed.speed_orchestrator import BowlingSpeedEngine, BowlingSpeedOutput
 from speed.fallback_speed_estimator import (
-    FallbackSpeedEstimator,
     create_canonical_camera_model,
     create_canonical_drs_line,
     create_canonical_reprojection_report,
@@ -63,6 +72,10 @@ from output.final_video import generate_final_video
 from output.diagnostic_video import generate_diagnostic_video
 from output.json_report import generate_json_report
 from output.excel_report import ExcelReportWriter
+
+
+# Written into every report and log, to show which code produced a result
+ACCURACY_ENGINE_VERSION = "accuracy-4.0 (reviewed bounce, essential QC, lineage)"
 
 
 def setup_logger(log_level: str = "INFO", log_dir: str = "storage/logs") -> logging.Logger:
@@ -141,75 +154,143 @@ class CricketSpeedPipeline:
             device=self.model_config.get("inference", {}).get("device", "auto")
         )
 
-        # Robust Fallback Speed Estimator for challenging/uncalibrated captures
-        self.fallback_estimator = FallbackSpeedEstimator(
-            default_pitch_length_m=phys.get("wicket_distance_m", 20.12)
-        )
-
-    def locate_delivery_window(self, loader: VideoLoader, bowler_det: BowlerDetector) -> Tuple[int, int, Optional[int]]:
+    @staticmethod
+    def allocate_run_directory(base_dir: str, run_id: str) -> str:
         """
-        Fast temporal pre-scan using motion energy profiling with edge suppression to locate
-        the active bowler delivery stride and ball flight window (~150-180 frames).
-        Prevents picking end-of-video celebration frames where bowler walks up to the camera.
+        Claims a directory that belongs to this run only. A caller that already made a folder
+        named after the run (web service) gets that folder; everyone else gets base_dir/run_<id>.
+        The claim file is created exclusively, so two runs can never share a folder.
         """
-        total = loader.metadata.total_frames
-        fps = loader.metadata.fps
-        short_clip = total <= 250   # whole clip is the window, but the motion peak is still needed
+        own = base_dir if os.path.basename(os.path.normpath(base_dir)) == run_id \
+            else os.path.join(base_dir, f"run_{run_id}")
+        attempt, path = 1, own
+        while True:
+            os.makedirs(path, exist_ok=True)
+            try:
+                with open(os.path.join(path, ".run_claim"), "x", encoding="utf-8") as f:
+                    f.write(run_id)
+                return path
+            except FileExistsError:
+                attempt += 1
+                path = os.path.join(own, f"attempt_{attempt}")
 
-        cap = cv2.VideoCapture(loader.video_path)
-        step = 4
-        prev_gray = None
-        motion_profile = []
+    @staticmethod
+    def _guided_rejector(det_mgr):
+        """Geometry and static-background checks of the main pass, applied to guided candidates."""
+        detector = det_mgr.ball_detector
+        static = [o for frame in det_mgr.raw_ball_observations.values() for o in frame
+                  if o.rejection_reason == STATIC_BACKGROUND]
+        rules = det_mgr.static_filter
 
-        for idx in range(total):
-            if idx % step == 0:
-                ret, frame = cap.read()
-                if not ret:
+        def reject(bbox, width, height, crop):
+            reason = detector.geometric_filter.rejection_reason(bbox, width, height, (crop, crop))
+            if reason is not None or not rules.enabled:
+                return reason
+            cx, cy = (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
+            diameter = max(0.1, (bbox[2] - bbox[0] + bbox[3] - bbox[1]) / 2.0)
+            for obj in static:
+                anchor = max(0.1, obj.apparent_diameter_px)
+                radius = max(rules.radius_px, rules.radius_diameter_ratio * anchor)
+                if (np.hypot(cx - obj.center[0], cy - obj.center[1]) <= radius
+                        and max(diameter, anchor) / min(diameter, anchor) <= rules.max_size_ratio):
+                    return STATIC_BACKGROUND
+            return None
+
+        return reject
+
+    @staticmethod
+    def _candidate_lineage(raw_by_frame, merged_by_frame, guided_records, track, kalman_decisions, fit_frames):
+        """One record per detector candidate: source, decision, tracker decision and use in the fit."""
+        selected = {id(o) for o in track}
+
+        def entry(obs, timestamp, status, reason):
+            in_track = id(obs) in selected
+            return {
+                "frame_index": obs.frame_index, "timestamp_sec": timestamp,
+                "source": obs.detection_source, "bbox": [round(float(v), 1) for v in obs.bbox],
+                "confidence": round(float(obs.confidence), 3), "status": status, "reason": reason,
+                "in_delivery_track": in_track,
+                "kalman_decision": kalman_decisions.get(obs.frame_index, "NOT_PRESENTED") if in_track
+                else "NOT_PRESENTED",
+                "in_speed_fit": in_track and obs.frame_index in fit_frames,
+            }
+
+        records = []
+        for frame in sorted(raw_by_frame):
+            merged = {id(o) for o in merged_by_frame.get(frame, [])}
+            for obs in raw_by_frame[frame]:
+                status, reason = obs.acceptance_status, obs.rejection_reason
+                if status != "REJECTED" and id(obs) not in merged:
+                    status, reason = "MERGED", "overlapping detection of the same object"
+                records.append(entry(obs, obs.timestamp_sec, status, reason))
+        for rec in guided_records:
+            obs = rec["observation"]
+            records.append(entry(obs, obs.timestamp_sec, obs.acceptance_status, obs.rejection_reason))
+        return records
+
+    @staticmethod
+    def _frames_for_guided_search(video_path, processed_frames, first_frame):
+        """Re-reads the processed frames from first_frame on, with the timestamps already recorded."""
+        timestamps = {f["frame_index"]: f["timestamp_sec"] for f in processed_frames}
+        cap = cv2.VideoCapture(video_path)
+        try:
+            idx = 0
+            while idx <= max(timestamps, default=-1):
+                if not cap.grab():  # decode forward, as the main pass does; no seeking
                     break
-                small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_NEAREST)
-                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-                if prev_gray is not None:
-                    diff = cv2.absdiff(gray, prev_gray)
-                    val = float(np.mean(diff))
-                    motion_profile.append((idx, val))
-                prev_gray = gray
-            else:
-                if not cap.grab():
-                    break
-        cap.release()
+                if idx >= first_frame and idx in timestamps:
+                    ok, frame = cap.retrieve()
+                    if not ok:
+                        break
+                    yield idx, timestamps[idx], frame
+                idx += 1
+        finally:
+            cap.release()
 
-        if not motion_profile:
-            return 0, total, None
+    def locate_delivery_window(self, loader: VideoLoader, camera_model: Optional[CameraModel] = None) -> DeliveryWindow:
+        """
+        Finds the bowling delivery with a lightweight pass over the whole video.
+        camera_model must only be passed when it comes from a real calibration.
+        """
+        cfg = DeliveryWindowConfig.from_dict(self.settings.get("delivery_window"))
+        meta = loader.metadata
+        try:
+            return locate_delivery(meta.file_path, meta.fps, meta.total_frames, cfg, camera_model=camera_model)
+        except Exception as e:
+            self.logger.warning(f"Delivery localization failed ({e}). Analysing the full video.")
+            return DeliveryWindow(0, meta.total_frames, None, "FULL_VIDEO_FALLBACK", 0.0, f"Localization error: {e}")
 
-        # Weight down extreme video edges (first 8% and last 12% where camera handling or walk-up occurs)
-        weighted = []
-        for idx, val in motion_profile:
-            t_rel = idx / float(total)
-            weight = 1.0
-            if t_rel < 0.08 or t_rel > 0.88:
-                weight = 0.35
-            weighted.append(val * weight)
+    def calibrate_from_stumps(self, video_path: str):
+        """Calibration from both wickets seen across the whole video; None if no stumps model."""
+        detector = self.calib_manager.stump_detector
+        model = getattr(detector, "_model", None)
+        if model is None:
+            return None
 
-        window_sz = 5
-        smoothed = np.convolve(weighted, np.ones(window_sz) / window_sz, mode="same")
-        peak_idx = motion_profile[int(np.argmax(smoothed))][0]
+        def detect(image):
+            boxes = []
+            for size in (960, 1280):
+                for res in model.predict(image, conf=0.25, imgsz=size, device=detector.device, verbose=False):
+                    boxes += [(tuple(b.xyxy[0].tolist()), float(b.conf[0])) for b in res.boxes]
+            return boxes
 
-        if short_clip:
-            return 0, total, peak_idx
-
-        w_before = int(round(fps * 0.35))
-        w_after = int(round(fps * 0.75))
-
-        start_frame = max(0, peak_idx - w_before)
-        end_frame = min(total, peak_idx + w_after)
-        return start_frame, end_frame, peak_idx
+        try:
+            return calibrate_from_video(
+                video_path, detect,
+                pitch_length_m=self.geometry.pitch_length_crease_to_crease_m,
+                stump_height_m=self.geometry.stump_height_m,
+            )
+        except Exception as e:
+            self.logger.warning(f"Stump pair calibration failed: {e}")
+            return None
 
     @staticmethod
     def speed_overlay_anchor_frame(
         release_event: Optional[Any],
         peak_frame: Optional[int],
         fps: float,
-        total_frames: int
+        total_frames: int,
+        probable_release_frame: Optional[int] = None
     ) -> Optional[int]:
         """
         Frame at which the ball leaves the bowler's hand; the speed overlay is timed from it.
@@ -217,10 +298,9 @@ class CricketSpeedPipeline:
         1) A genuine release found by the release detector is used as is. The detector returns a
            placeholder at frame 0 (observation_mode NOT_OBSERVED, is_valid False) when it cannot
            see the release, and that placeholder must never be used as a real release.
-        2) Otherwise the release is estimated as the end of the delivery window: the strongest
-           motion (run-up / delivery stride) plus 0.75 s, the same window length the pipeline
-           already uses for the delivery.
-        3) If neither is available, returns None (the speed is then shown only at the end).
+        2) Otherwise the probable release frame from delivery-window localization, if any.
+        3) Otherwise, if a motion peak is given, that peak plus 0.75 s.
+        4) If none is available, returns None (the speed is then shown only at the end).
         """
         if (
             release_event is not None
@@ -230,6 +310,9 @@ class CricketSpeedPipeline:
             and release_event.frame_index > 0
         ):
             return int(release_event.frame_index)
+
+        if probable_release_frame is not None and probable_release_frame > 0:
+            return max(0, min(int(probable_release_frame), int(total_frames) - 1))
 
         if peak_frame is not None and peak_frame > 0 and fps and fps > 0:
             est = int(round(peak_frame + 0.75 * fps))
@@ -249,15 +332,19 @@ class CricketSpeedPipeline:
         output_dir: Optional[str] = None,
         generate_videos: bool = True,
         generate_diagnostic: bool = True,
-        progress_callback: Optional[Any] = None
+        progress_callback: Optional[Any] = None,
+        run_id: Optional[str] = None
     ) -> Dict[str, Any]:
         """Runs complete video processing, 3D tracking, and speed estimation."""
+        run_id = run_id or uuid.uuid4().hex
+        self.logger.info(f"Run {run_id}: engine {ACCURACY_ENGINE_VERSION}, module {os.path.abspath(__file__)}")
         self.logger.info(f"Opening video: {video_path}")
         if progress_callback:
             progress_callback(5.0, "Opening video and reading metadata")
         video_cfg = self.settings.get("video", {})
         results_dir = output_dir or self.settings.get("system", {}).get("results_dir", "storage/results")
         os.makedirs(results_dir, exist_ok=True)
+        results_dir = self.allocate_run_directory(results_dir, run_id)
 
         # 1. Video Loading and Metadata
         loader = VideoLoader(
@@ -325,6 +412,8 @@ class CricketSpeedPipeline:
             except Exception as e:
                 self.logger.warning(f"Could not parse custom calibration data: {e}")
 
+        calibration_route = "SUPPLIED" if camera_model is not None else None
+
         # Priority B: Locked persistent calibration for this exact video hash
         if camera_model is None and os.path.isfile(locked_calib_path):
             self.logger.info(f"Loading existing locked calibration for video {metadata.file_hash[:8]}: {locked_calib_path}")
@@ -334,8 +423,37 @@ class CricketSpeedPipeline:
             reproj_report = ReprojectionReport.from_dict(reproj_dict) if reproj_dict else None
             if "drs_line" in calib_data and calib_data["drs_line"]:
                 drs_line = DRSLine.from_dict(calib_data["drs_line"])
+            problem = camera_implausibility(camera_model, max(metadata.width, metadata.height))
+            if problem:
+                self.logger.warning(f"Locked calibration ignored: {problem}.")
+                camera_model, reproj_report, drs_line = None, None, None
 
-        # Priority C: Automatic Stump Detection & DRS Line Calibration (Primary Workflow)
+            else:
+                calibration_route = "LOCKED_FILE"
+
+        # Priority C: Both wickets seen across the whole video
+        if camera_model is None and not force_manual:
+            stumps_res = self.calibrate_from_stumps(video_path)
+            if stumps_res is not None and stumps_res.success:
+                calibration_route = "STUMP_PAIR"
+                camera_model, drs_line = stumps_res.camera_model, stumps_res.drs_line
+                errors = stumps_res.per_point_errors_px
+                values = np.array(list(errors.values()))
+                rmse = float(np.sqrt(np.mean(values ** 2)))
+                reproj_report = ReprojectionReport(
+                    per_point_errors=errors, mean_error_px=float(values.mean()),
+                    median_error_px=float(np.median(values)), max_error_px=float(values.max()),
+                    worst_point=max(errors, key=errors.get),
+                    confidence_score=min(0.9, float(np.exp(-values.mean() / 2.5))),
+                    is_acceptable=True, rmse_px=rmse,
+                    summary_diagnostics={"mode": "STUMP_PAIR", "camera": stumps_res.camera,
+                                         "image_points": stumps_res.image_points},
+                )
+                self.logger.info(f"Calibrated from both wickets: {stumps_res.camera}")
+            elif stumps_res is not None:
+                self.logger.warning(f"Stump pair calibration unavailable: {stumps_res.message}")
+
+        # Priority C2: single-frame Automatic Stump Detection & DRS Line Calibration
         if camera_model is None and not force_manual:
             self.logger.info("Executing Primary Workflow: Automatic Stump Detection & DRS-Line Calibration...")
             # Try frame 0, then sample frames across the beginning of the video
@@ -355,12 +473,17 @@ class CricketSpeedPipeline:
                     video_hash=metadata.file_hash
                 )
                 if res.success and res.camera_model is not None:
+                    problem = camera_implausibility(res.camera_model, max(metadata.width, metadata.height))
+                    if problem:
+                        self.logger.warning(f"Automatic calibration on frame {s_idx} rejected: {problem}.")
+                        continue
                     auto_calib_res = res
                     self.logger.info(f"Automatic calibration succeeded on frame {s_idx}! Mean reproj error: {res.reprojection_report.mean_error_px:.2f}px")
                     break
 
             if auto_calib_res is not None and auto_calib_res.camera_model is not None:
                 camera_model = auto_calib_res.camera_model
+                calibration_route = "AUTO_SINGLE_FRAME"
                 reproj_report = auto_calib_res.reprojection_report
                 drs_line = auto_calib_res.drs_line
                 self.logger.info(f"Automatic calibration locked to: {locked_calib_path}")
@@ -447,7 +570,9 @@ class CricketSpeedPipeline:
                 f"Detectors will initialize in stub/injection mode."
             )
 
+        filter_cfg = inf_cfg.get("candidate_filter", {})
         ball_det = BallDetector(
+            geometric_filter=GeometricCandidateFilter(**filter_cfg.get("geometric", {})),
             model_path=ball_path,
             confidence_threshold=models_cfg.get("ball", {}).get("confidence_threshold", 0.15),
             min_candidate_confidence=tiled_cfg.get("tile_min_conf", 0.12),
@@ -479,35 +604,54 @@ class CricketSpeedPipeline:
             ball_detector=ball_det,
             bowler_detector=bowler_det,
             stumps_detector=stumps_det,
-            bowler_interval=3
+            bowler_interval=3,
+            static_filter=StaticBackgroundFilter(**filter_cfg.get("static_background", {}))
         )
 
-        refiner = BoundingBoxRefiner()
         quality_assessor = ObservationQualityAssessor()
 
         res_scale = max(metadata.width, metadata.height) / 1080.0
         fps_norm = max(30.0, float(metadata.fps))
-        outlier_rejector = OutlierRejector(
-            max_interframe_displacement_px=140.0 * res_scale,
-            nominal_dt_sec=1.0 / fps_norm
-        )
         pred_mgr = PredictionManager(
             max_consecutive_predictions=self.settings.get("tracking", {}).get("max_consecutive_predictions", 3),
             max_pixel_distance=110.0 * res_scale * (60.0 / fps_norm)
         )
 
+        if reproj_report is not None:
+            reproj_report.summary_diagnostics = {
+                **(reproj_report.summary_diagnostics or {}),
+                "calibration_route": calibration_route or "MANUAL_OR_CANONICAL",
+                "assumptions": calibration_assumptions(
+                    self.geometry.pitch_length_crease_to_crease_m, self.geometry.stump_height_m),
+            }
+
         # 3.5 Delivery Action Temporal Windowing
-        start_frame, end_frame, peak_frame = self.locate_delivery_window(loader, bowler_det)
+        # Pitch geometry is only trusted for localization when it comes from a real calibration
+        canonical_calibration = bool(
+            reproj_report is not None
+            and (getattr(reproj_report, "summary_diagnostics", None) or {}).get("mode") == "CANONICAL_SYNTHETIC"
+        )
+        if progress_callback:
+            progress_callback(18.0, "Locating the bowling delivery")
+        window = self.locate_delivery_window(loader, None if canonical_calibration else camera_model)
+        start_frame, end_frame = window.start_frame, window.end_frame
         self.logger.info(
-            f"Targeting active delivery window: frames {start_frame}..{end_frame} "
-            f"({end_frame - start_frame} frames out of {metadata.total_frames})"
+            f"Targeting delivery window: frames {start_frame}..{end_frame - 1} "
+            f"({end_frame - start_frame} of {metadata.total_frames} frames), method={window.method}, "
+            f"confidence={window.confidence:.2f}, probable_release={window.probable_release_frame}. {window.reason}"
         )
 
         # 4. Sequential Detection and Tracking Pass
         self.logger.info("Executing detection and temporal tracking pass across delivery frames...")
         tot_f = max(1, end_frame - start_frame)
-        step_stride = 2 if metadata.fps >= 50.0 else 1
+        step_stride = 1  # accuracy mode: every original frame in the window is analysed
+        processed_frames = []
+        candidates_by_frame = {}
         for frame_idx, ts, frame_bgr in loader.iter_frames(start_frame=start_frame, end_frame=end_frame, step=step_stride):
+            processed_frames.append(
+                {"frame_index": frame_idx, "timestamp_sec": round(ts, 6),
+                 "source": loader.ts_manager.get_source(frame_idx)}
+            )
             if progress_callback and ((frame_idx - start_frame) % 4 == 0 or frame_idx >= end_frame - step_stride):
                 p_pct = 25.0 + 45.0 * ((frame_idx - start_frame) / tot_f)
                 progress_callback(p_pct, f"Tracking ball & bowler (frame {frame_idx + 1}/{end_frame})")
@@ -515,26 +659,65 @@ class CricketSpeedPipeline:
             det_res = det_mgr.process_frame(frame_bgr, frame_idx, ts)
             raw_cands = det_res["ball_candidates"]
 
-            # Assess quality and refine candidates
-            refined_cands = []
             for c in raw_cands:
                 quality_assessor.assess(c, metadata.width, metadata.height)
-                refined = refiner.refine(frame_bgr, c)
-                refined_cands.append(refined)
 
-            # Filter candidates through outlier rejector with resolution-scaled dt
-            last_accepted = pred_mgr.history[-1].observation if pred_mgr.history else None
-            last_ts = pred_mgr.history[-1].timestamp_sec if pred_mgr.history else (ts - 1.0 / fps_norm)
-            dt_step = max(1e-4, ts - last_ts)
-            accepted_cands = outlier_rejector.filter_candidates(refined_cands, last_accepted, dt_sec=dt_step)
+            # Every candidate that passed the geometric and static filters goes to track selection.
+            # Motion is judged over whole tracks; a per-box morphology score would drop the small,
+            # distant ball.
+            # Detector boxes are used unrefined: contour-based diameters jump between frames.
+            candidates_by_frame[frame_idx] = raw_cands
 
-            # Step Kalman track
-            pred_mgr.step(frame_idx, ts, accepted_cands)
+        # 4.5 Select the delivered ball among all candidate tracks, then run the Kalman tracker on it
+        release_time = (
+            loader.ts_manager.get_timestamp(window.probable_release_frame)
+            if window.probable_release_frame is not None else None
+        )
+        ball_track, track_selection = select_delivery_track(
+            candidates_by_frame, metadata.width, metadata.height,
+            release_time_sec=release_time,
+            bowler_path=window.details.get("bowler_path"),
+            config=DeliveryTrackConfig.from_dict(self.settings.get("delivery_track")),
+        )
+        # Look again, near the predicted position, in frames where the track has no ball
+        guided_added = []
+        guided_records: List[Dict[str, Any]] = []
+        guided_timing: Dict[str, float] = {"crops": 0, "inference_sec": 0.0}
+        if len(ball_track) >= 2 and self.settings.get("guided_search", {}).get("enabled", True):
+            if progress_callback:
+                progress_callback(70.0, "Searching for missed ball positions")
+            selected_points = len(ball_track)
+            ball_track, guided_added = extend_track(
+                ball_track,
+                self._frames_for_guided_search(video_path, processed_frames, ball_track[0].frame_index),
+                det_mgr.ball_detector._predict_raw,
+                target_classes=det_mgr.ball_detector.target_classes,
+                reject=self._guided_rejector(det_mgr),
+                records=guided_records,
+                timing=guided_timing,
+            )
+            self.logger.info(
+                f"Guided search added {len(guided_added)} ball detections to {selected_points} track points."
+            )
 
-            # Early exit if ball flight tracking has concluded
-            if pred_mgr.is_confirmed and not pred_mgr.is_active and len(pred_mgr.get_real_detected_points()) >= 6:
-                self.logger.info(f"Ball delivery trajectory tracking concluded at frame {frame_idx}.")
-                break
+        kalman_decisions: Dict[int, str] = {}
+        if ball_track:
+            by_frame = {obs.frame_index: obs for obs in ball_track}
+            for frame in processed_frames:
+                idx = frame["frame_index"]
+                if ball_track[0].frame_index <= idx <= ball_track[-1].frame_index:
+                    # The tracker marks what it is given; pass copies so detection records stay intact
+                    given = [copy.copy(by_frame[idx])] if idx in by_frame else []
+                    pred_mgr.step(idx, frame["timestamp_sec"], given)
+                    if given:
+                        kalman_decisions[idx] = (given[0].acceptance_status if given[0].rejection_reason is None
+                                                 else f"REJECTED: {given[0].rejection_reason}")
+            self.logger.info(
+                f"Delivery ball track selected: frames {ball_track[0].frame_index}.."
+                f"{ball_track[-1].frame_index} ({len(ball_track)} detections)."
+            )
+        else:
+            self.logger.warning("No candidate track behaves like a delivered ball. Nothing is tracked.")
 
         # Check camera stability
         stability_rep = loader.get_stability_report()
@@ -550,6 +733,14 @@ class CricketSpeedPipeline:
         release_event = release_det.detect_release(
             pred_mgr.get_all_points(), det_mgr.bowler_observations
         )
+        # Kept for diagnostics: what the release detector actually reported
+        release_detection = {
+            "detected": bool(release_event is not None and release_event.is_valid),
+            "frame_index": release_event.frame_index if release_event is not None and release_event.is_valid else None,
+            "observation_mode": getattr(release_event, "observation_mode", None),
+            "status": getattr(release_event, "status", None),
+            "rejection_reason": getattr(release_event, "rejection_reason", None),
+        }
 
         # 6. 3D Trajectory Fitting
         trajectory_result: Optional[TrajectoryFitResult] = None
@@ -598,35 +789,104 @@ class CricketSpeedPipeline:
             release_speed_result=release_speed
         )
 
-        # Fallback Speed Estimation if strict 10-gate criteria failed or release_speed is None
-        if not qc_result.is_measured or release_speed is None:
-            self.logger.info("Executing Fallback Speed Estimation for unconstrained/mobile capture...")
-            fallback_res = self.fallback_estimator.estimate_fallback(
-                metadata=metadata,
-                camera_model=camera_model,
-                tracked_points=pred_mgr.get_all_points(),
-                real_tracked_points=pred_mgr.get_real_detected_points(),
-                bowler_observations=det_mgr.bowler_observations,
-                raw_ball_observations=det_mgr.raw_ball_observations,
-                release_event=release_event,
-                radar_speed=radar_speed,
-                qc_result=qc_result,
-                delivery_peak_frame=peak_frame
+        # 7.5 Bounce-anchored speed from a real calibration and the selected ball track
+        bounce_speed = None
+        if not canonical_calibration and ball_track and not qc_result.is_measured:
+            image_points = (getattr(reproj_report, "summary_diagnostics", None) or {}).get("image_points")
+            perturbed, calibration_uncertainty = wicket_perturbation(
+                camera_model, image_points, metadata.width, metadata.height,
+                self.geometry.pitch_length_crease_to_crease_m, self.geometry.stump_height_m)
+            if progress_callback:
+                progress_callback(82.0, "Fitting ball flight to the bounce")
+            bounce_speed = estimate_bounce_speed(
+                ball_track, camera_model, max(metadata.width, metadata.height), perturbed_camera=perturbed
             )
-            release_speed = fallback_res["release_speed"]
-            c1_c2_result = fallback_res["c1_c2_result"]
-            qc_result = fallback_res["qc_result"]
-            if trajectory_result is None:
-                trajectory_result = fallback_res.get("trajectory_result")
-            if release_event is None:
-                release_event = fallback_res.get("release_event")
-            if camera_model is None:
-                camera_model = fallback_res.get("camera_model")
+            bounce_speed.details["calibration_uncertainty"] = calibration_uncertainty
+            self.logger.info(f"Bounce speed fit: {bounce_speed.to_dict()}")
+
+        # A speed computed on the assumed (canonical) camera is never a measurement
+        failure_codes = []
+        if canonical_calibration:
+            failure_codes.append("CALIBRATION_NOT_MEASURED: assumed camera model, no real calibration.")
+        if not ball_track:
+            failure_codes.append("NO_DELIVERY_BALL_TRACK: no candidate track behaves like a delivered ball.")
+
+        if bounce_speed is not None and not bounce_speed.success:
+            failure_codes.append(f"BOUNCE_FIT_FAILED: {bounce_speed.reason}")
+
+        # What the strict 3D method produced is kept separately for debugging
+        strict_attempt = {
+            "quality_control": qc_result.to_dict(),
+            "trajectory": trajectory_result,
+            "release_speed": release_speed.to_dict() if release_speed else None,
+        }
+        calibration_method = (
+            (getattr(reproj_report, "summary_diagnostics", None) or {}).get("mode", "SUPPLIED_OR_SINGLE_FRAME")
+            if reproj_report else "NONE"
+        )
+
+        bounce_qc = None
+        if bounce_speed is not None and bounce_speed.success:
+            # Essential checks come first: no number exists unless they pass
+            fit_frames = set(bounce_speed.details["used_frames"])
+            fit_frames.add(bounce_speed.details["first_frame_after_bounce"])
+            used_times = [o.timestamp_sec for o in ball_track if o.frame_index in fit_frames]
+            timestamps_ok = (all(b > a for a, b in zip(used_times, used_times[1:]))
+                             and not any(c["frame_index"] in fit_frames for c in loader.ts_manager.corrections))
+            bounce_qc = qc_pipeline.audit_bounce_estimate(
+                bounce_speed, reproj_report, calibration_method,
+                release_detected=release_detection["detected"], is_camera_stable=is_camera_stable,
+                is_timestamp_valid=timestamps_ok, video_fps=metadata.fps,
+                calibration_problem=camera_implausibility(camera_model, max(metadata.width, metadata.height)),
+            )
+            qc_result = bounce_qc
+            if bounce_qc.status == "NOT_MEASURED":
+                reason = bounce_qc.rejection_reason
+                bounce_speed.success, bounce_speed.reason = False, reason
+                bounce_speed.speed_kmh = bounce_speed.uncertainty_kmh = bounce_speed.velocity_m_s = None
+                failure_codes.append(f"ESSENTIAL_CHECK_FAILED: {reason}")
+
+        if bounce_speed is not None and bounce_speed.success:
+            # An estimate from real observations; not validated against radar, so never MEASURED
+            speed, unc = bounce_speed.speed_kmh, bounce_speed.uncertainty_kmh
+            release_speed = ReleaseSpeedResult(
+                speed_km_h=speed, speed_m_s=round(speed / 3.6, 2), uncertainty_km_h=unc,
+                ci_95_lower_km_h=None, ci_95_upper_km_h=None,  # no statistically justified interval
+                velocity_vector_m_s=bounce_speed.velocity_m_s, c1_release_pos_m=bounce_speed.release_position_m,
+                release_timestamp_sec=None,  # the release moment was not what this speed refers to
+                speed_reference=EARLY_FLIGHT, reference_timestamp_sec=bounce_speed.release_time_sec,
+                is_valid=True, status="ESTIMATED",
+                rejection_reason="ESTIMATED early-flight speed: bounce-anchored fit, not validated against radar.",
+                elevation_deg=float(np.degrees(np.arctan2(
+                    bounce_speed.velocity_m_s[2], np.hypot(*bounce_speed.velocity_m_s[:2])))),
+                azimuth_deg=float(np.degrees(np.arctan2(*bounce_speed.velocity_m_s[:2]))),
+                calculation_logs=[
+                    f"Bounce-anchored fit on {bounce_speed.points_used} ball positions, "
+                    f"error {bounce_speed.rmse_px}px.",
+                    f"Estimated early-flight speed at the first used observation (frame "
+                    f"{bounce_speed.release_frame}), not at the release.",
+                ],
+            )
+            c1_c2_result = None
+            framewise_report = None
+        # No substitute speed: a failed measurement is reported as NOT_MEASURED with no number
+        elif failure_codes or not qc_result.is_measured or release_speed is None:
+            release_speed = None
+            c1_c2_result = None
+            framewise_report = None
+            qc_result.status = "NOT_MEASURED"
+            qc_result.is_measured = False
+            reasons = failure_codes + ([qc_result.rejection_reason]
+                                       if qc_result.rejection_reason and qc_result is not bounce_qc else [])
+            qc_result.rejection_reason = " | ".join(reasons) or "Speed could not be computed."
+            qc_result.all_failures.extend(code.split(":")[0] for code in failure_codes)
+        else:
+            release_speed.speed_reference = DETECTED_RELEASE
 
         # Log status
-        if qc_result.is_measured and release_speed is not None:
+        if qc_result.is_measured:
             self.logger.info(
-                f"MEASUREMENT SUCCESSFUL: Release Speed = {release_speed.speed_km_h:.1f} km/h "
+                f"MEASUREMENT SUCCESSFUL: Release speed = {release_speed.speed_km_h:.1f} km/h "
                 f"(+- {release_speed.uncertainty_km_h:.1f} km/h), QC Score = {qc_result.quality_score:.0f}/100"
             )
             if c1_c2_result is not None and c1_c2_result.is_valid:
@@ -635,20 +895,8 @@ class CricketSpeedPipeline:
                     f"over {c1_c2_result.distance_3d_m:.2f} m"
                 )
         else:
-            speed_val = release_speed.speed_km_h if release_speed else 0.0
-            unc_val = release_speed.uncertainty_km_h if release_speed else 0.0
-            self.logger.info(
-                f"ESTIMATED DELIVERY SPEED: Release Speed = {speed_val:.1f} km/h "
-                f"(+- {unc_val:.1f} km/h), QC Score = {qc_result.quality_score:.0f}/100"
-            )
-            if c1_c2_result is not None and c1_c2_result.is_valid:
-                self.logger.info(
-                    f"C1-C2 Baseline Speed = {c1_c2_result.average_speed_km_h:.1f} km/h "
-                    f"over {c1_c2_result.distance_3d_m:.2f} m"
-                )
-            self.logger.info(
-                f"Status Notes: {qc_result.rejection_reason}"
-            )
+            self.logger.info(f"{qc_result.status}: {qc_result.rejection_reason}"
+                             + (f" Speed = {release_speed.speed_km_h:.1f} km/h" if release_speed else ""))
 
         # 8. Generate Outputs
         if progress_callback:
@@ -659,6 +907,142 @@ class CricketSpeedPipeline:
         final_vid_path = os.path.join(results_dir, f"{base_name}_final.mp4")
         diag_vid_path = os.path.join(results_dir, f"{base_name}_diagnostic.mp4")
 
+        # Candidate filtering and tracking audit (added under extra_info; existing keys unchanged)
+        diagnostics = det_mgr.get_candidate_diagnostics()
+        selected = pred_mgr.get_real_detected_points()
+        diagnostics["tracking"] = {
+            "tracker_selected_observations": [
+                {
+                    "frame_index": pt.frame_index,
+                    "center": [round(c, 2) for c in pt.observation.center],
+                    "width": round(pt.observation.width, 2),
+                    "height": round(pt.observation.height, 2),
+                    "confidence": round(pt.observation.confidence, 4),
+                    "detection_source": pt.observation.detection_source,
+                }
+                for pt in selected if pt.observation is not None
+            ],
+            "detector_backed_points": len(selected),
+            "predicted_points": len(pred_mgr.get_predicted_points()),
+            "interpolated_points": 0,
+        }
+
+        decoded = [f["frame_index"] for f in processed_frames]
+        missing = sorted(set(range(start_frame, end_frame)) - set(decoded))
+        if missing:
+            self.logger.warning(f"{len(missing)} frames in the delivery window could not be decoded.")
+        processing_diagnostics = {
+            "total_video_frames": metadata.total_frames,
+            "recording_fps": round(metadata.fps, 5),
+            "fps_note": "Container frame rate; the capture rate of slow-motion exports is not read.",
+            "frame_index_base": 0,
+            "delivery_window": window.to_dict(),
+            "track_selection": track_selection,
+            "guided_search": {
+                "added_count": len(guided_added), "added": guided_added,
+                "candidates_examined": len(guided_records), **guided_timing,
+            },
+            "ball_inference_total_sec": round(
+                diagnostics["ball_inference_time"]["total_sec"] + guided_timing["inference_sec"], 3),
+            "probable_release_frame": window.probable_release_frame,
+            "release_detection": release_detection,
+            "frame_stride": step_stride,
+            "total_processed_frames": len(processed_frames),
+            "missing_or_skipped_frames": missing,
+            "timestamps": {
+                **loader.ts_manager.summary(),
+                "corrections": loader.ts_manager.corrections,
+                "frames": processed_frames,
+            },
+            "detection_counts": {
+                "raw": diagnostics["total_raw_candidates"],
+                "accepted": diagnostics["accepted_raw_candidates"],
+                "rejected": diagnostics["rejected_raw_candidates"],
+                "accepted_after_nms": diagnostics["accepted_after_nms"],
+                "tracker_selected": len(selected),
+                "guided_candidates": len(guided_records),
+                "guided_accepted": len(guided_added),
+            },
+            "speed_is_physical_measurement": bool(qc_result.is_measured),
+        }
+
+        if bounce_speed is not None and bounce_speed.success:
+            speed_method = "BOUNCE_ANCHORED_3D_FIT"
+        elif release_speed is not None:
+            speed_method = "STRICT_3D_TRAJECTORY"
+        else:
+            speed_method = "NONE"
+        runtime = {
+            "accuracy_engine_version": ACCURACY_ENGINE_VERSION,
+            "source_module": os.path.abspath(__file__),
+            "run_id": run_id,
+            "input_file_hash": metadata.file_hash,
+            "original_fps": round(metadata.fps, 5),
+            "frame_stride": step_stride,
+            "processing_window": [start_frame, end_frame - 1],
+            "total_processed_frames": len(processed_frames),
+            "accepted_ball_observations": diagnostics["accepted_raw_candidates"],
+            "rejected_ball_observations": diagnostics["rejected_raw_candidates"],
+            "calibration_method": (reproj_report.summary_diagnostics or {}).get("mode", "SUPPLIED_OR_SINGLE_FRAME")
+            if reproj_report else None,
+            "calibration_is_real": not canonical_calibration,
+            "release_detection": release_detection,
+            "strict_trajectory_valid": bool(trajectory_result is not None and trajectory_result.is_valid),
+            "speed_method": speed_method,
+            "status": qc_result.status,
+            "fallback_executed": False,
+        }
+        self.logger.info(f"Runtime summary: {runtime}")
+
+        # Everything reported as the result belongs to the active method
+        bounce_active = speed_method == "BOUNCE_ANCHORED_3D_FIT"
+        # Without a reported speed there is no active trajectory; the failed attempt is kept aside
+        has_speed = release_speed is not None
+        active_trajectory = trajectory_result if has_speed else None
+        active_points = trajectory_result.fitted_3d_points if has_speed and trajectory_result else None
+        if bounce_active:
+            active_points = bounce_speed.details["fitted_points"]
+            active_trajectory = {
+                "method": speed_method, "status": "ESTIMATED", "is_valid": True,
+                "rmse_pixels": bounce_speed.rmse_px,
+                "initial_position_m": bounce_speed.release_position_m,
+                "initial_velocity_m_s": bounce_speed.velocity_m_s,
+                "bounce_position_m": bounce_speed.bounce_position_m,
+                "fitted_3d_points": active_points,
+            }
+        speed_reference = release_speed.speed_reference if release_speed is not None else None
+        label = speed_label(speed_reference, release_detection["detected"])
+        candidate_lineage = self._candidate_lineage(
+            det_mgr.raw_ball_observations, candidates_by_frame, guided_records, ball_track, kalman_decisions,
+            set(bounce_speed.details.get("used_frames", [])) if bounce_speed else set())
+        accuracy = {
+            "run_id": run_id,
+            "active_speed_method": speed_method,
+            "speed_reference": speed_reference,
+            "actual_release_frame": release_detection["frame_index"],
+            "first_tracked_ball_frame": ball_track[0].frame_index if ball_track else None,
+            "last_tracked_ball_frame": ball_track[-1].frame_index if ball_track else None,
+            "tracked_observations": len(ball_track),
+            "calibration_method": calibration_method,
+            "camera": (getattr(reproj_report, "summary_diagnostics", None) or {}).get("camera")
+            if reproj_report else None,
+            "calibration_reprojection_error_px": reproj_report.mean_error_px if reproj_report else None,
+            "bounce_fit": bounce_speed.to_dict() if bounce_speed else None,
+            "quality_breakdown": qc_result.to_dict(),
+        }
+        if bounce_active:
+            accuracy.update({
+                "first_used_observation_frame": bounce_speed.release_frame,
+                "bounce_frame": bounce_speed.bounce_frame,
+                "fitted_bounce_time_sec": bounce_speed.details["fitted_bounce_time_sec"],
+                "used_observations": bounce_speed.points_used,
+                "missing_frames": bounce_speed.details["missing_frames"],
+                "flight_path_to_bounce_m": bounce_speed.details["flight_path_to_bounce_m"],
+                "reprojection_rmse_px": bounce_speed.rmse_px,
+                "velocity_m_s": bounce_speed.velocity_m_s,
+                "uncertainty": bounce_speed.details["uncertainty"],
+            })
+
         # JSON Report
         generate_json_report(
             output_path=json_out_path,
@@ -666,14 +1050,23 @@ class CricketSpeedPipeline:
             camera_model=camera_model,
             reprojection_report=reproj_report,
             release_event=release_event,
-            trajectory_result=trajectory_result,
+            trajectory_result=active_trajectory,
             release_speed=release_speed,
             c1_c2_result=c1_c2_result,
             qc_result=qc_result,
-            extra_info={"radar_speed": radar_speed},
+            extra_info={
+                "accuracy_diagnostics": accuracy,
+                "failed_calculations": {"strict_3d": strict_attempt} if bounce_active or not has_speed else {},
+                "radar_speed": radar_speed,
+                "runtime": runtime,
+                "candidate_diagnostics": diagnostics,
+                "bounce_speed": bounce_speed.to_dict() if bounce_speed else None,
+                "processing_diagnostics": processing_diagnostics,
+                "candidate_lineage": candidate_lineage,
+            },
             framewise_report=framewise_report,
             raw_observations=det_mgr.raw_ball_observations,
-            reconstructed_3d_points=trajectory_result.fitted_3d_points if trajectory_result else None
+            reconstructed_3d_points=active_points
         )
 
         # Excel Report
@@ -682,13 +1075,21 @@ class CricketSpeedPipeline:
             "filename": metadata.file_name,
             "radar_speed": radar_speed,
             "calculated_speed": release_speed.speed_km_h if release_speed else None,
+            "speed_reference": speed_reference,
+            "release_detected": release_detection["detected"],
             "c1_c2_speed": c1_c2_result.average_speed_km_h if c1_c2_result else None,
-            "calibration_status": "VALID" if (reproj_report and reproj_report.is_acceptable) else "ESTIMATED",
+            "calibration_status": (
+                "VALID" if (reproj_report and reproj_report.is_acceptable and not canonical_calibration)
+                else "ESTIMATED"
+            ),
             "reprojection_error_px": reproj_report.mean_error_px if reproj_report else None,
-            "detected_frames": len(pred_mgr.get_real_detected_points()),
-            "predicted_frames": len(pred_mgr.history) - len(pred_mgr.get_real_detected_points()),
-            "release_confidence": release_event.confidence if release_event else None,
-            "trajectory_rmse_px": trajectory_result.rmse_pixels if trajectory_result else None,
+            "detected_frames": bounce_speed.points_used if bounce_active else len(pred_mgr.get_real_detected_points()),
+            "predicted_frames": 0 if bounce_active else
+            len(pred_mgr.history) - len(pred_mgr.get_real_detected_points()),
+            "release_confidence": release_event.confidence
+            if release_event is not None and release_detection["detected"] else None,
+            "trajectory_rmse_px": bounce_speed.rmse_px if bounce_active else (
+                trajectory_result.rmse_pixels if trajectory_result else None),
             "speed_uncertainty_kmh": release_speed.uncertainty_km_h if release_speed else None,
             "final_status": qc_result.status,
             "rejection_reason": qc_result.rejection_reason,
@@ -697,12 +1098,17 @@ class CricketSpeedPipeline:
 
         # Frame where the ball leaves the hand: the speed overlay is timed from here
         speed_anchor_frame = self.speed_overlay_anchor_frame(
-            release_event, peak_frame, metadata.fps, metadata.total_frames
+            release_event, None, metadata.fps, metadata.total_frames,
+            # The first tracked ball position is closer to the release than the window estimate
+            probable_release_frame=ball_track[0].frame_index if ball_track else window.probable_release_frame
+        )
+        anchor_time_sec = (
+            loader.ts_manager.get_timestamp(speed_anchor_frame) if speed_anchor_frame is not None else None
         )
         if speed_anchor_frame is not None:
             self.logger.info(
                 f"Speed overlay anchored at frame {speed_anchor_frame} "
-                f"(t = {speed_anchor_frame / metadata.fps:.2f}s); it appears 1.0 s later."
+                f"(t = {anchor_time_sec:.2f}s); it appears 1.0 s later."
             )
 
         # Videos
@@ -717,7 +1123,8 @@ class CricketSpeedPipeline:
                 release_speed=release_speed,
                 fps=metadata.fps,
                 release_frame_index=speed_anchor_frame,
-                show_delay_after_release_sec=1.0
+                show_delay_after_release_sec=1.0,
+                speed_label=label,
             )
             if generate_diagnostic:
                 generate_diagnostic_video(
@@ -728,7 +1135,8 @@ class CricketSpeedPipeline:
                     tracked_points=pred_mgr.get_all_points(),
                     release_event=release_event,
                     c1_c2_result=c1_c2_result,
-                    trajectory_result=trajectory_result,
+                    # The failed strict trajectory is not drawn next to a bounce-fit speed
+                    trajectory_result=None if bounce_active or not has_speed else trajectory_result,
                     release_speed=release_speed,
                     qc_result=qc_result,
                     fps=metadata.fps
@@ -738,11 +1146,20 @@ class CricketSpeedPipeline:
             progress_callback(100.0, "Analysis complete")
 
         return {
+            "run_id": run_id,
+            "engine_version": ACCURACY_ENGINE_VERSION,
+            "speed_method": speed_method,
+            "speed_reference": speed_reference,
+            "release_detected": release_detection["detected"],
             "status": qc_result.status,
             "release_speed_kmh": release_speed.speed_km_h if release_speed else None,
             "c1_c2_speed_kmh": c1_c2_result.average_speed_km_h if c1_c2_result else None,
             "uncertainty_kmh": release_speed.uncertainty_km_h if release_speed else None,
-            "release_time_sec": (speed_anchor_frame / metadata.fps) if speed_anchor_frame is not None else None,
+            "speed_label": label,
+            # Only a detected release has a release time; the overlay timing is a separate value
+            "release_time_sec": loader.ts_manager.get_timestamp(release_detection["frame_index"])
+            if release_detection["detected"] else None,
+            "speed_overlay_time_sec": anchor_time_sec,
             "qc_score": qc_result.quality_score,
             "rejection_reason": qc_result.rejection_reason,
             "json_report": json_out_path,
@@ -788,7 +1205,7 @@ def main():
         unc = res.get('uncertainty_kmh')
         unc_str = f" (+- {unc:.1f} km/h)" if unc is not None else ""
         spd_str = f"{spd:.1f} km/h" if spd is not None else "N/A"
-        print(f"Release Speed:      {spd_str}{unc_str} [{res.get('status')}]")
+        print(f"{res.get('speed_label', 'Ball speed')}: {spd_str}{unc_str} [{res.get('status')}]")
         if res.get('c1_c2_speed_kmh'):
             print(f"C1-C2 Avg Speed:    {res.get('c1_c2_speed_kmh'):.1f} km/h")
         if res.get('qc_score') is not None:

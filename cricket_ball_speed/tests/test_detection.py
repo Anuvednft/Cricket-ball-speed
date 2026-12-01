@@ -207,7 +207,7 @@ class TestDetection(unittest.TestCase):
         self.assertEqual(dev, "cpu")
 
         dev_auto, _, _ = ModelValidator.resolve_device("auto")
-        self.assertIn(dev_auto, ["cpu", "cuda:0"])
+        self.assertIn(dev_auto, ["cpu", "cuda:0", "mps"])
 
     # -------------------------------------------------------------------------
     # 4. Coordinate Restoration & Upscaling Tests

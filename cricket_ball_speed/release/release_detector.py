@@ -50,8 +50,9 @@ class ReleaseEvent:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "frame_index": self.frame_index,
-            "timestamp_sec": round(self.timestamp_sec, 5),
+            # An unidentified release has no frame or time; placeholders are not exported
+            "frame_index": self.frame_index if self.is_valid else None,
+            "timestamp_sec": round(self.timestamp_sec, 5) if self.is_valid else None,
             "c1_pixel": [round(c, 2) for c in self.c1_pixel],
             "confidence": round(self.confidence, 4),
             "hand_position_pixel": [round(c, 2) for c in self.hand_position_pixel],
@@ -280,7 +281,12 @@ class ReleaseDetector:
                         # Estimated release occurred slightly before first detection
                         dt_back = min(0.04, dist_to_hand / speed_px_s)
                         est_t1 = max(0.0, first_t - dt_back)
-                        est_frame = max(0, int(round(first_frame - (dt_back / 0.00833))))
+                        # Frame interval from the observations' own timestamps and frame numbers
+                        frame_interval = float(np.median([
+                            (b.timestamp_sec - a.timestamp_sec) / (b.frame_index - a.frame_index)
+                            for a, b in zip(real_points, real_points[1:]) if b.frame_index > a.frame_index
+                        ]))
+                        est_frame = max(0, int(round(first_frame - (dt_back / frame_interval))))
 
                         conf = float(0.55 * hand_conf + 0.25 * np.exp(-dist_to_hand / 70.0) + 0.20)
                         conf = min(0.75, conf) # Temporally estimated release capped at 0.75
@@ -293,7 +299,7 @@ class ReleaseDetector:
                             hand_position_pixel=(hx, hy),
                             observation_mode="TEMPORALLY_ESTIMATED",
                             timing_uncertainty_sec=max(0.008, dt_back),
-                            timing_uncertainty_frames=max(1.0, dt_back / 0.00833),
+                            timing_uncertainty_frames=max(1.0, dt_back / frame_interval),
                             supporting_detections_count=len(real_points),
                             separation_velocity_px_s=speed_px_s,
                             ball_to_hand_distance_px=dist_to_hand,

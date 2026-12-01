@@ -46,19 +46,26 @@ class FrameDecoder:
     ) -> Generator[Tuple[int, float, np.ndarray], None, None]:
         """
         Yields (frame_idx, timestamp_seconds, frame_bgr) sequentially.
-        Supports frame decimation via step to accelerate CPU inference.
+        frame_idx is always the original video frame index; step > 1 skips frames.
         """
-        self._cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        start_frame = max(0, int(start_frame))
+        # Reach the start frame by decoding forward. Seeking by frame number can land on the
+        # wrong frame in variable-frame-rate files.
+        self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        for _ in range(start_frame):
+            if not self._cap.grab():
+                return
         current_idx = start_frame
         max_idx = end_frame if end_frame is not None else self.total_frames
         stride = max(1, int(step))
 
         while current_idx < max_idx:
-            pts_msec = self._cap.get(cv2.CAP_PROP_POS_MSEC)
             ret, frame = self._cap.read()
             if not ret or frame is None:
                 break
-            
+            # CAP_PROP_POS_MSEC describes the most recently decoded frame: read it after read()
+            pts_msec = self._cap.get(cv2.CAP_PROP_POS_MSEC)
+
             ts_sec = self.ts_manager.add_timestamp(current_idx, pts_msec)
             yield current_idx, ts_sec, frame
             current_idx += 1

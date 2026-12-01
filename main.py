@@ -112,7 +112,7 @@ def main():
             unc = res.get('uncertainty_kmh')
             unc_str = f" (+- {unc:.1f} km/h)" if unc is not None else ""
             spd_str = f"{spd:.1f} km/h" if spd is not None else "N/A"
-            print(f"Release Speed:      {spd_str}{unc_str} [{res.get('status')}]")
+            print(f"{res.get('speed_label', 'Ball speed')}: {spd_str}{unc_str} [{res.get('status')}]")
             if res.get("c1_c2_speed_kmh"):
                 print(f"C1-C2 Avg Speed:    {res.get('c1_c2_speed_kmh'):.1f} km/h")
             if res.get("qc_score") is not None:

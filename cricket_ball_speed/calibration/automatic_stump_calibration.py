@@ -24,6 +24,8 @@ import numpy as np
 
 from .drs_line import DRSLine, DRSLineValidator
 
+from detection.model_validator import ModelValidator
+
 logger = logging.getLogger("CricketBallSpeed.AutoStumps")
 
 
@@ -121,7 +123,8 @@ class AutomaticStumpDetector:
     ):
         self.model_path = model_path
         self.conf_threshold = confidence_threshold
-        self.device = device
+        # Resolve "auto" here: leaving it to the library would pick Apple Metal (see ModelValidator)
+        self.device = ModelValidator.resolve_device(device)[0]
         self._model = None
         self._load_model()
 

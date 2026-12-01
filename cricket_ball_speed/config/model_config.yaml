@@ -44,6 +44,27 @@ inference:
   half_precision: false             # FP16 if supported
   batch_size: 1
   
+  # Phase 1B: hard rejection of invalid ball candidates before tracking.
+  # Pixel values are in original video pixels. They were checked on 2160x3840 portrait video
+  # only; review them for a different resolution, lens or camera distance.
+  candidate_filter:
+    geometric:
+      enabled: true
+      min_diameter_px: 2.5          # mean of box width and height
+      max_diameter_px: 90.0
+      max_box_side_px: 150.0        # longer side, allows motion blur
+      max_aspect_ratio: 3.2
+      tile_sized_ratio: 0.75        # box spanning this share of a tile = false positive
+    static_background:
+      enabled: true
+      radius_px: 4.0
+      radius_diameter_ratio: 0.15
+      max_size_ratio: 1.5
+      min_hits: 8                   # processed frames at the same position ...
+      min_duration_sec: 0.5         # ... lasting at least this long
+      max_gap_sec: 0.5
+      bowler_margin_ratio: 0.20     # never reject near the bowler (ball held in hand)
+
   # Tiled inference for high-res frames to catch tiny ball
   tiled_inference:
     enabled: true

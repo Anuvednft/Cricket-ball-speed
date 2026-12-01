@@ -74,8 +74,10 @@ class ModelValidator:
     def resolve_device(cls, requested_device: str = "auto") -> Tuple[str, bool, Optional[str]]:
         """
         Determines the execution device:
-        - "auto": chooses CUDA if available, else CPU.
+        - "auto": chooses CUDA if available, else CPU. Apple Metal is not chosen automatically:
+          with the supported PyTorch versions it can return corrupted box coordinates.
         - "cuda": verifies CUDA is available.
+        - "mps": verifies the Apple Silicon GPU is available.
         - "cpu": standard CPU.
         """
         if not TORCH_AVAILABLE:
@@ -85,6 +87,9 @@ class ModelValidator:
         cuda_avail = torch.cuda.is_available()
         gpu_name = torch.cuda.get_device_name(0) if cuda_avail else None
 
+        mps_backend = getattr(torch.backends, "mps", None)
+        mps_avail = mps_backend is not None and mps_backend.is_available()
+
         req = requested_device.lower().strip()
         if req == "auto":
             if cuda_avail:
@@ -92,13 +97,17 @@ class ModelValidator:
                 logger.info(f"Hardware acceleration detected: using GPU '{gpu_name}' ({selected}).")
             else:
                 selected = "cpu"
-                logger.info("No CUDA GPU detected; defaulting to CPU.")
+                logger.info("No CUDA GPU detected; using CPU.")
         elif req.startswith("cuda"):
             if not cuda_avail:
                 logger.warning(f"CUDA was requested ('{requested_device}') but torch.cuda.is_available() is False. Falling back to CPU.")
                 selected = "cpu"
             else:
                 selected = requested_device
+        elif req == "mps":
+            if not mps_avail:
+                logger.warning("MPS was requested but is not available. Falling back to CPU.")
+            selected = "mps" if mps_avail else "cpu"
         else:
             selected = "cpu"
 

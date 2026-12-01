@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from ball_processing.ball_observations import BallObservation
+from ball_processing.candidate_filter import GeometricCandidateFilter
 from .tiled_inference import (
     compute_tiles,
     restore_tile_coordinates,
@@ -48,7 +49,8 @@ class BallDetector:
         device: str = "auto",
         target_classes: Optional[List[int]] = None,
         class_names: Optional[List[str]] = None,
-        mock_predictor: Optional[Callable[[np.ndarray], List[Tuple[List[float], float, int]]]] = None
+        mock_predictor: Optional[Callable[[np.ndarray], List[Tuple[List[float], float, int]]]] = None,
+        geometric_filter: Optional[GeometricCandidateFilter] = None
     ):
         self.model_path = model_path
         self.conf_thresh = confidence_threshold
@@ -74,6 +76,9 @@ class BallDetector:
         self.target_classes: List[int] = [0]
         self.all_classes: Dict[int, str] = {}
         self.last_raw_candidates: List[BallObservation] = []
+        # Hard geometric gate. Raw candidates are preserved; only accepted ones are returned.
+        self.geometric_filter = geometric_filter or GeometricCandidateFilter()
+        self.last_rejected_candidates: List[BallObservation] = []
         self._injected_detections: Dict[int, List[BallObservation]] = {}
 
         # Per-frame diagnostics of the most recent detect() call (logging only)
@@ -158,7 +163,8 @@ class BallDetector:
         tile_count: int,
         raw: List[BallObservation],
         merged: List[BallObservation],
-        inference_sec: float
+        inference_sec: float,
+        rejected: List[BallObservation]
     ):
         """Stores and logs one summary line per processed frame."""
         boxes = [
@@ -171,13 +177,14 @@ class BallDetector:
             "tile_count": tile_count,
             "raw_detections": len(raw),
             "merged_detections": len(merged),
+            "rejected_detections": len(rejected),
             "boxes": boxes,
             "inference_ms": inference_sec * 1000.0,
         }
         # Only the 5 strongest boxes are printed to keep the log small
         logger.info(
             f"BALL_DIAG frame={frame_idx} size={frame_w}x{frame_h} tiles={tile_count} "
-            f"raw={len(raw)} merged={len(merged)} infer_ms={inference_sec * 1000.0:.0f} "
+            f"raw={len(raw)} rejected={len(rejected)} merged={len(merged)} infer_ms={inference_sec * 1000.0:.0f} "
             f"boxes=[{'; '.join(boxes[:5])}]"
         )
 
@@ -228,22 +235,29 @@ class BallDetector:
         5. Preserves all raw detections.
         6. Merges overlapping duplicate detections via global NMS.
         7. Returns merged observations while preserving low-confidence candidates.
+
+        Geometrically implausible boxes are removed before NMS. They stay available in
+        last_raw_candidates / last_rejected_candidates with a rejection_reason.
         """
+        h, w = frame_bgr.shape[:2]
+
         # Test injection path
         if frame_idx in self._injected_detections:
             injected = self._injected_detections[frame_idx]
             self.last_raw_candidates = list(injected)
-            return list(injected)
+            accepted, self.last_rejected_candidates = self.geometric_filter.split(injected, w, h)
+            return accepted
 
-        h, w = frame_bgr.shape[:2]
         raw_candidates: List[BallObservation] = []
 
         # Overlapping tiled inference over the whole frame at native resolution.
         # When tiling is active the tiles cover every pixel, so no separate full-frame pass is run.
         tile_count = 0
+        tile_dims: Optional[Tuple[int, int]] = None
         start_time = time.perf_counter()
         if self.use_tiling and (w > self.tile_w or h > self.tile_h):
             tile_count = len(self.tiled_engine.get_tiles(w, h))
+            tile_dims = (min(self.tile_w, w), min(self.tile_h, h))
             _, tile_raw = self.tiled_engine.process_tiled_frame(
                 frame_bgr=frame_bgr,
                 frame_idx=frame_idx,
@@ -274,13 +288,17 @@ class BallDetector:
         # Store all raw candidates for audit trail before deduplication
         self.last_raw_candidates = list(raw_candidates)
 
+        # Hard geometric rejection (confidence cannot override it)
+        accepted, rejected = self.geometric_filter.split(raw_candidates, w, h, tile_dims)
+        self.last_rejected_candidates = rejected
+
         # 3. Merge duplicate detections across full-frame and overlapping tiles
-        if len(raw_candidates) > 1:
-            merged_candidates = merge_candidate_observations(raw_candidates, iou_threshold=self.nms_iou)
+        if len(accepted) > 1:
+            merged_candidates = merge_candidate_observations(accepted, iou_threshold=self.nms_iou)
         else:
-            merged_candidates = raw_candidates
+            merged_candidates = accepted
 
         self._record_diagnostics(
-            frame_idx, w, h, tile_count, raw_candidates, merged_candidates, inference_sec
+            frame_idx, w, h, tile_count, raw_candidates, merged_candidates, inference_sec, rejected
         )
         return merged_candidates

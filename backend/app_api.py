@@ -130,6 +130,7 @@ def _run_pipeline(video_path: str, output_dir: str) -> Dict[str, Any]:
         output_dir=output_dir,
         generate_videos=True,
         generate_diagnostic=False,
+        run_id=os.path.basename(output_dir),  # the request folder is this run's folder
     )
 
 
@@ -167,6 +168,9 @@ def _process(request_id: str) -> None:
             quality_score=res.get("qc_score"),
             message=None if release else (res.get("rejection_reason") or "Speed could not be measured."),
             output_path=output_path,
+            report_path=res.get("json_report"),
+            speed_reference=res.get("speed_reference"),
+            speed_label=res.get("speed_label"),
         )
     except Exception:
         logger.exception("App analysis %s failed", request_id)

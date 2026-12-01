@@ -78,33 +78,50 @@ class VideoService:
                 logger.debug(f"Task {task_id} disk read notice: {e}")
         return None
 
+    def _unique_upload_path(self, filename: str) -> Tuple[str, str, str]:
+        """
+        (original name, stored name, stored path). Every upload gets its own random name, so no
+        request, thread or worker process can replace another upload.
+        """
+        original = os.path.basename(filename or "video.mp4") or "video.mp4"
+        stem, ext = os.path.splitext(original)
+        stored = f"{stem[:80]}_{uuid.uuid4().hex}{ext}"
+        return original, stored, os.path.join(self.upload_dir, stored)
+
     def save_uploaded_file_stream(self, upload_file) -> Dict[str, Any]:
         """Streams uploaded video in chunks directly to disk to minimize memory footprint."""
-        safe_name = os.path.basename(getattr(upload_file, "filename", "video.mp4") or "video.mp4")
-        dest_path = os.path.join(self.upload_dir, safe_name)
+        original, stored, dest_path = self._unique_upload_path(getattr(upload_file, "filename", None))
 
-        with open(dest_path, "wb") as f:
-            while chunk := upload_file.file.read(1024 * 1024):
-                f.write(chunk)
+        # Written aside first, so an incomplete upload is never visible under its final name
+        part_path = os.path.join(self.upload_dir, f".{uuid.uuid4().hex}.part")
+        try:
+            with open(part_path, "wb") as f:
+                while chunk := upload_file.file.read(1024 * 1024):
+                    f.write(chunk)
+            os.replace(part_path, dest_path)
+        finally:
+            if os.path.exists(part_path):
+                os.remove(part_path)
 
         metadata = self.get_video_metadata(dest_path)
         return {
-            "file_name": safe_name,
+            "file_name": stored,
+            "original_file_name": original,
             "file_path": dest_path,
             "metadata": metadata
         }
 
     def save_uploaded_video(self, filename: str, content: bytes) -> Dict[str, Any]:
         """Saves uploaded video file and extracts metadata."""
-        safe_name = os.path.basename(filename)
-        dest_path = os.path.join(self.upload_dir, safe_name)
+        original, stored, dest_path = self._unique_upload_path(filename)
 
-        with open(dest_path, "wb") as f:
+        with open(dest_path, "xb") as f:
             f.write(content)
 
         metadata = self.get_video_metadata(dest_path)
         return {
-            "file_name": safe_name,
+            "file_name": stored,
+            "original_file_name": original,
             "file_path": dest_path,
             "metadata": metadata
         }
@@ -375,7 +392,8 @@ class VideoService:
                 pipeline = CricketSpeedPipeline(
                     config_dir=os.path.join(CBS_DIR, "config")
                 )
-                output_dir = os.path.join(ROOT_DIR, "storage", "results")
+                # One folder per task, so runs never overwrite each other
+                output_dir = os.path.join(ROOT_DIR, "storage", "results", "runs", task_id)
 
                 res = pipeline.process_delivery(
                     video_path=video_path,
@@ -385,7 +403,8 @@ class VideoService:
                     output_dir=output_dir,
                     generate_videos=True,        # final video with speed badge
                     generate_diagnostic=False,   # slow HUD video stays off for web
-                    progress_callback=on_progress
+                    progress_callback=on_progress,
+                    run_id=task_id
                 )
 
                 with self._lock:

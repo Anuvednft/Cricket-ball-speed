@@ -115,7 +115,17 @@ class ExcelReportWriter:
         rel_conf = row_data.get("release_confidence")
         traj_rmse = row_data.get("trajectory_rmse_px") or row_data.get("trajectory_quality")
         speed_unc = row_data.get("speed_uncertainty_kmh") or row_data.get("speed_uncertainty")
-        rejection_reason = row_data.get("rejection_reason") or ("None (Passed QC)" if is_measured else ("ESTIMATED: Fallback" if is_estimated else "REJECTED"))
+        rejection_reason = row_data.get("rejection_reason") or ("None (Passed QC)" if is_measured else ("ESTIMATED" if is_estimated else "REJECTED"))
+        speed_reference = row_data.get("speed_reference")
+        if speed_reference and not row_data.get("release_detected"):
+            # The column keeps its position; its title states what the number refers to
+            self.ws.cell(row=1, column=4, value="Estimated Early-Flight Speed (km/h)")
+        if "speed_reference" in row_data:
+            column = len(EXCEL_HEADERS) + 1
+            header = self.ws.cell(row=1, column=column, value="Speed Reference")
+            header.font = self.ws.cell(row=1, column=1).font.copy()
+            header.fill = self.ws.cell(row=1, column=1).fill.copy()
+            self.ws.cell(row=row_idx, column=column, value=speed_reference or "N/A")
 
         values = [
             filename,

@@ -9,7 +9,6 @@ from .framewise_speed import FramewiseSpeedCalculator, FramewiseSpeedReport
 from .speed_validator import SpeedValidator
 from .speed_orchestrator import BowlingSpeedEngine, BowlingSpeedOutput
 from .fallback_speed_estimator import (
-    FallbackSpeedEstimator,
     create_canonical_camera_model,
     create_canonical_drs_line,
     create_canonical_reprojection_report,
@@ -26,7 +25,6 @@ __all__ = [
     "SpeedValidator",
     "BowlingSpeedEngine",
     "BowlingSpeedOutput",
-    "FallbackSpeedEstimator",
     "create_canonical_camera_model",
     "create_canonical_drs_line",
     "create_canonical_reprojection_report",

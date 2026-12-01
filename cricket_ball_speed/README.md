@@ -10,7 +10,6 @@ A production-grade computer vision system for calculating 3D cricket bowling vel
 cricket_ball_speed/
 │
 ├── main.py                          # CLI orchestrator & end-to-end pipeline
-├── requirements.txt                 # Python dependencies
 │
 ├── config/
 │   ├── settings.yaml                # Global logging, device, tracking & output settings
@@ -146,8 +145,8 @@ The system uses standard ICC and MCC cricket ground dimensions:
 # Clone or navigate to the repository
 cd cricket_ball_speed
 
-# Install dependencies
-pip install -r requirements.txt
+# Install dependencies (requirements.txt is in the project root)
+pip install -r ../requirements.txt
 ```
 
 ---

@@ -93,6 +93,98 @@ class QualityControlPipeline:
         self.min_fps = min_fps
         self.max_c1_c2_overspeed = max_c1_c2_overspeed_kmh
 
+    def audit_bounce_estimate(
+        self,
+        bounce: Any,
+        reprojection_report: Optional[ReprojectionReport],
+        calibration_method: str,
+        release_detected: bool,
+        is_camera_stable: bool,
+        is_timestamp_valid: bool,
+        min_continuity: float = 0.80,
+        max_bounce_gap_frames: int = 1,
+        video_fps: Optional[float] = None,
+        calibration_problem: Optional[str] = None,
+    ) -> QualityControlResult:
+        """
+        Audit of a bounce-anchored estimate, using only data of that calculation.
+        The result is never MEASURED: the method has not been validated against an independent
+        reference, which is itself one of the gates.
+
+        Essential checks decide whether a number may be reported at all: if one fails the status
+        is NOT_MEASURED. The other gates are limitations of an estimate. The score is computed
+        over the scored gates only; essential-only checks do not raise it.
+        """
+        d = bounce.details
+        frames = d.get("used_frames", [])
+        span = (frames[-1] - frames[0] + 1) if frames else 0
+        continuity = len(frames) / span if span else 0.0
+        gap = d.get("max_consecutive_missing_frames", 0)
+        # Frames between the last pre-bounce observation used and the next one
+        bounce_gap = d.get("frames_missing_around_bounce")
+        error = reprojection_report.mean_error_px if reprojection_report is not None else None
+
+        gates: Dict[str, Dict[str, Any]] = {
+            "observation_count": {"passed": len(frames) >= self.min_dets, "measured": len(frames),
+                                  "required_min": self.min_dets},
+            "observation_gaps": {"passed": gap <= self.max_pred_gap, "max_consecutive_missing_frames": gap,
+                                 "allowed": self.max_pred_gap},
+            "observation_continuity": {"passed": continuity >= min_continuity,
+                                       "share_of_frames_observed": round(continuity, 3),
+                                       "required_min": min_continuity},
+            "calibration": {"passed": error is not None and error <= self.max_reproj, "method": calibration_method,
+                            "reprojection_error_px": error, "note": "Four stump points constrain six camera "
+                            "values; a small error does not show that depth is accurate."},
+            "bounce_detection": {"passed": bounce_gap is not None and bounce_gap <= max_bounce_gap_frames,
+                                 "frames_missing_around_bounce": bounce_gap, "allowed": max_bounce_gap_frames},
+            "reprojection_error": {"passed": bounce.rmse_px is not None and bounce.rmse_px <= self.max_traj_rmse,
+                                   "rmse_px": bounce.rmse_px,
+                                   "threshold_max_px": self.max_traj_rmse},
+            "speed_uncertainty": {"passed": bounce.uncertainty_kmh is not None
+                                  and bounce.uncertainty_kmh <= self.max_speed_unc,
+                                  "uncertainty_kmh": bounce.uncertainty_kmh, "threshold_max_kmh": self.max_speed_unc},
+            "release_detection": {"passed": bool(release_detected), "detected": bool(release_detected)},
+            "camera_stability": {"passed": bool(is_camera_stable)},
+            "timestamp_validity": {"passed": bool(is_timestamp_valid)},
+            "independent_validation": {"passed": False, "measured": "NOT_VALIDATED"},
+        }
+        checks = {name: bool(g["passed"]) for name, g in gates.items()}
+        failures = [name.upper() + "_FAILED" for name, ok in checks.items() if not ok]
+        passed = sum(checks.values())
+        raw_score = 100.0 * passed / len(checks)
+        score = min(raw_score, 49.0)  # same cap as for every result that is not MEASURED
+        solver = d.get("solver", {})
+        essential: Dict[str, Optional[str]] = {
+            "physical_fit": None if bounce.success else bounce.reason,
+            "solver_convergence": None if solver.get("converged") else "the flight fit did not converge",
+            "calibration": calibration_problem or (None if checks["calibration"]
+                                                   else "calibration missing or reprojection error too high"),
+            "reprojection_error": None if bounce.rmse_px is not None and checks["reprojection_error"]
+            else f"flight fit error {bounce.rmse_px}px exceeds {self.max_traj_rmse}px",
+            "observation_count": None if checks["observation_count"] else "too few ball observations",
+            "timestamp_validity": None if checks["timestamp_validity"] else "unusable frame timestamps",
+            "camera_stability": None if checks["camera_stability"] else "the camera moved",
+            "frame_rate": None if video_fps is None or video_fps >= self.min_fps
+            else f"frame rate {video_fps:.2f} is below the required {self.min_fps}",
+        }
+        blocking = {name: why for name, why in essential.items() if why}
+        diagnostics = {"method": "BOUNCE_ANCHORED_3D_FIT", "total_gates": len(checks), "passed_gates": passed,
+                       "failed_gates": len(checks) - passed, "score_before_cap": round(raw_score, 1),
+                       "cap_for_unmeasured": 49.0,
+                       "essential_checks": {n: {"passed": why is None, "reason": why}
+                                            for n, why in essential.items()}}
+        return QualityControlResult(
+            status="NOT_MEASURED" if blocking else "ESTIMATED",
+            quality_score=score,
+            is_measured=False,
+            rejection_reason=("NOT_MEASURED: " + "; ".join(f"{n}: {w}" for n, w in blocking.items())) if blocking
+            else "ESTIMATED: bounce-anchored fit, not validated against radar.",
+            audit_checks=checks,
+            check_details=gates,
+            all_failures=failures,
+            diagnostics=diagnostics,
+        )
+
     def audit(
         self,
         video_fps: float,

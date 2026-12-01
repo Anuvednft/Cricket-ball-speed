@@ -22,6 +22,10 @@
     originalVideoSrc: null,
     analysisTaskId: null,
     pollInterval: null,
+    requestGeneration: 0,        // increases with every new video selection
+    requestAbort: null,          // aborts fetches of the previous selection
+    liveGeneration: 0,           // increases with every recorded live delivery
+    livePollInterval: null,
     analysisResult: null,
     isAnalyzing: false,
 
@@ -56,6 +60,8 @@
     videoFileInput: document.getElementById('videoFileInput'),
     browseVideoBtn: document.getElementById('browseVideoBtn'),
     sampleChipsList: document.getElementById('sampleChipsList'),
+
+    speedTitleText: document.getElementById('speedTitleText'),
 
     // Progress Card
     analysisProgressCard: document.getElementById('analysisProgressCard'),
@@ -469,6 +475,10 @@
       el.liveSpeedStatusBadge.textContent = 'CALCULATING SPEED...';
     }
 
+    // Only the newest recorded delivery may update the live panel
+    const generation = ++state.liveGeneration;
+    if (state.livePollInterval) clearInterval(state.livePollInterval);
+
     try {
       const formData = new FormData();
       formData.append('file', file);
@@ -490,12 +500,18 @@
       if (!analyzeRes.ok) throw new Error('Analysis start failed');
       const analyzeData = await analyzeRes.json();
       const taskId = analyzeData.task_id;
+      if (generation !== state.liveGeneration) return;
 
       const pollLiveResult = setInterval(async () => {
         try {
           const tRes = await fetch(`/api/tasks/${taskId}`);
+          if (generation !== state.liveGeneration) {
+            clearInterval(pollLiveResult);
+            return;
+          }
           if (tRes.ok) {
             const task = await tRes.json();
+            if (generation !== state.liveGeneration) return;
             if (task.status === 'COMPLETED') {
               clearInterval(pollLiveResult);
               displayLiveDeliveryResult(task.result);
@@ -511,8 +527,10 @@
           clearInterval(pollLiveResult);
         }
       }, 500);
+      state.livePollInterval = pollLiveResult;
 
     } catch (e) {
+      if (generation !== state.liveGeneration) return;
       console.error('Live delivery processing error:', e);
       if (el.liveSpeedStatusBadge) {
         el.liveSpeedStatusBadge.className = 'measurement-pill not-measured';
@@ -524,25 +542,27 @@
   function displayLiveDeliveryResult(res) {
     if (!res) return;
     const speedKmh = parseFloat(res.release_speed_kmh) || 0.0;
+    const hasSpeed = speedKmh > 0;
     const speedMph = (speedKmh * 0.621371).toFixed(1);
     const c1c2Kmh = parseFloat(res.c1_c2_speed_kmh) || 0.0;
-    const qcScore = res.qc_score || res.quality_score || 70;
-    const status = res.status || 'ESTIMATED';
+    const qcScore = res.qc_score ?? res.quality_score ?? null;
+    const status = res.status || 'NOT_MEASURED';
 
     if (el.liveSpeedNumber) el.liveSpeedNumber.textContent = speedKmh > 0 ? speedKmh.toFixed(1) : '--.-';
     if (el.liveSpeedMph) el.liveSpeedMph.textContent = speedKmh > 0 ? `${speedMph} mph` : '--.- mph';
-    if (el.liveC1C2Speed) el.liveC1C2Speed.textContent = `${c1c2Kmh.toFixed(1)} km/h`;
-    if (el.liveQcScore) el.liveQcScore.textContent = `${Math.round(qcScore)} / 100`;
+    if (el.liveC1C2Speed) el.liveC1C2Speed.textContent = c1c2Kmh > 0 ? `${c1c2Kmh.toFixed(1)} km/h` : '--.- km/h';
+    if (el.liveQcScore) el.liveQcScore.textContent = qcScore !== null ? `${Math.round(qcScore)} / 100` : '-- / 100';
 
     if (el.liveSpeedStatusBadge) {
-      el.liveSpeedStatusBadge.className = 'measurement-pill measured';
-      el.liveSpeedStatusBadge.textContent = `${status}: ${speedKmh.toFixed(1)} KM/H`;
+      el.liveSpeedStatusBadge.className = 'measurement-pill ' +
+        (status === 'MEASURED' ? 'measured' : status === 'ESTIMATED' ? 'estimated' : 'not-measured');
+      el.liveSpeedStatusBadge.textContent = hasSpeed ? `${status}: ${speedKmh.toFixed(1)} KM/H` : 'NOT MEASURED';
     }
 
     state.sessionDeliveries.unshift({
       time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-      speedKmh: speedKmh.toFixed(1),
-      c1c2Kmh: c1c2Kmh.toFixed(1),
+      speedKmh: hasSpeed ? speedKmh.toFixed(1) : '--.-',
+      c1c2Kmh: c1c2Kmh > 0 ? c1c2Kmh.toFixed(1) : '--.-',
       status: status
     });
 
@@ -666,6 +686,29 @@
     }
   }
 
+  // --------------------------------------------------------------------------
+  // Request identity: only callbacks of the newest selection may touch the page
+  // --------------------------------------------------------------------------
+  function beginRequest() {
+    if (state.pollInterval) {
+      clearInterval(state.pollInterval);
+      state.pollInterval = null;
+    }
+    if (state.requestAbort) state.requestAbort.abort();
+    state.requestAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    state.analysisTaskId = null;
+    state.requestGeneration += 1;
+    return state.requestGeneration;
+  }
+
+  function isCurrent(generation) {
+    return generation === state.requestGeneration;
+  }
+
+  function requestSignal() {
+    return state.requestAbort ? state.requestAbort.signal : undefined;
+  }
+
   async function processSelectedFile(file) {
     const validExtensions = ['.mp4', '.mov', '.avi', '.webm'];
     const lowerName = file.name.toLowerCase();
@@ -680,6 +723,8 @@
       alert('File size exceeds the 500 MB limit.');
       return;
     }
+
+    const generation = beginRequest();
 
     // 1. INSTANT LOCAL PREVIEW: Load video into HTML5 player immediately with 0 latency
     if (state.originalVideoSrc && state.originalVideoSrc.startsWith('blob:')) {
@@ -709,7 +754,7 @@
     resetSpeedDisplayToCalculating();
 
     // 2. AUTOMATIC UPLOAD & BACKGROUND SPEED ANALYSIS
-    updateProgress(10, 'Uploading video to analysis server...');
+    updateProgress(0, 'Uploading video to analysis server...');
     showProgressCard(true);
 
     const formData = new FormData();
@@ -718,14 +763,17 @@
     try {
       const uploadRes = await fetch('/api/video/upload', {
         method: 'POST',
-        body: formData
+        body: formData,
+        signal: requestSignal()
       });
+      if (!isCurrent(generation)) return;
 
       if (!uploadRes.ok) {
         throw new Error(`Upload failed with status ${uploadRes.status}`);
       }
 
       const uploadData = await uploadRes.json();
+      if (!isCurrent(generation)) return;
       const serverPath = uploadData.file_path;
       state.currentVideoPath = serverPath;
 
@@ -735,9 +783,10 @@
       }
 
       // Automatically launch speed detection on the server
-      await triggerSpeedAnalysis(serverPath);
+      await triggerSpeedAnalysis(serverPath, generation);
 
     } catch (err) {
+      if (!isCurrent(generation)) return;
       console.error('Upload / processing error:', err);
       showProgressCard(false);
       resetSpeedDisplayToError(err.message || 'Processing failed');
@@ -748,6 +797,7 @@
   // Server-side Quick Test Deliveries
   // --------------------------------------------------------------------------
   async function loadServerVideo(videoPath, videoName, metadata) {
+    const generation = beginRequest();
     state.currentVideoPath = videoPath;
     state.currentVideoName = videoName;
     state.currentVideoMeta = metadata || null;
@@ -763,21 +813,22 @@
     if (metadata) {
       applyMetadataToUI(metadata);
     } else {
-      fetchVideoMetadata(videoPath);
+      fetchVideoMetadata(videoPath, generation);
     }
 
     // Reset speed readouts to calculating
     resetSpeedDisplayToCalculating();
 
     // Launch speed analysis immediately
-    await triggerSpeedAnalysis(videoPath);
+    await triggerSpeedAnalysis(videoPath, generation);
   }
 
-  async function fetchVideoMetadata(videoPath) {
+  async function fetchVideoMetadata(videoPath, generation) {
     try {
       const res = await fetch(`/api/video/metadata?video_path=${encodeURIComponent(videoPath)}`);
       if (res.ok) {
         const meta = await res.json();
+        if (!isCurrent(generation)) return;
         state.currentVideoMeta = meta;
         applyMetadataToUI(meta);
       }
@@ -796,15 +847,12 @@
   // --------------------------------------------------------------------------
   // Speed Detection Trigger & Polling
   // --------------------------------------------------------------------------
-  async function triggerSpeedAnalysis(videoPath) {
-    if (state.pollInterval) {
-      clearInterval(state.pollInterval);
-      state.pollInterval = null;
-    }
+  async function triggerSpeedAnalysis(videoPath, generation) {
+    if (!isCurrent(generation)) return;
 
     state.isAnalyzing = true;
     showProgressCard(true);
-    updateProgress(20, 'Analyzing delivery stride & bowling kinematics...');
+    updateProgress(0, 'Starting analysis on server...');
 
     try {
       const res = await fetch('/api/video/analyze', {
@@ -814,45 +862,56 @@
           video_path: videoPath,
           custom_calibration: null,
           radar_speed: null
-        })
+        }),
+        signal: requestSignal()
       });
+      if (!isCurrent(generation)) return;
 
       if (!res.ok) {
         throw new Error(`Analysis failed with status ${res.status}`);
       }
 
       const data = await res.json();
+      if (!isCurrent(generation)) return;
       state.analysisTaskId = data.task_id;
 
       // Start polling for task completion
-      startStatusPolling(data.task_id);
+      startStatusPolling(data.task_id, generation);
 
     } catch (e) {
+      if (!isCurrent(generation)) return;
       console.error('Trigger speed analysis error:', e);
       showProgressCard(false);
       resetSpeedDisplayToError('Could not start analysis');
     }
   }
 
-  function startStatusPolling(taskId) {
-    state.pollInterval = setInterval(async () => {
+  function startStatusPolling(taskId, generation) {
+    const active = () => isCurrent(generation) && state.analysisTaskId === taskId;
+    const timer = setInterval(async () => {
+      if (!active()) {
+        clearInterval(timer);
+        return;
+      }
       try {
-        const res = await fetch(`/api/video/analysis_status/${taskId}`);
-        if (!res.ok) return;
+        const res = await fetch(`/api/video/analysis_status/${taskId}`, { signal: requestSignal() });
+        if (!res.ok || !active()) return;
 
         const data = await res.json();
-        const pct = Math.max(25, data.progress_pct || 0);
-        const stage = data.stage || 'Calculating ball velocity...';
+        // A response may arrive after another video was chosen, or after this task finished
+        if (!active() || state.pollInterval !== timer) return;
+        const pct = data.progress_pct || 0;
+        const stage = data.stage || 'Waiting for server...';
 
         updateProgress(pct, stage);
 
         if (data.status === 'completed') {
-          clearInterval(state.pollInterval);
+          clearInterval(timer);
           state.pollInterval = null;
           state.isAnalyzing = false;
-          await retrieveAnalysisResult(taskId);
+          await retrieveAnalysisResult(taskId, generation);
         } else if (data.status === 'failed') {
-          clearInterval(state.pollInterval);
+          clearInterval(timer);
           state.pollInterval = null;
           state.isAnalyzing = false;
           showProgressCard(false);
@@ -862,24 +921,29 @@
         console.debug('Polling transient error:', err);
       }
     }, 1000);
+    state.pollInterval = timer;
   }
 
-  async function retrieveAnalysisResult(taskId) {
+  async function retrieveAnalysisResult(taskId, generation) {
+    const active = () => isCurrent(generation) && state.analysisTaskId === taskId;
     updateProgress(100, 'Speed calculation completed!');
     try {
-      const res = await fetch(`/api/video/analysis_result/${taskId}`);
+      const res = await fetch(`/api/video/analysis_result/${taskId}`, { signal: requestSignal() });
+      if (!active()) return;
       if (!res.ok) throw new Error('Could not fetch analysis result');
 
       const result = await res.json();
+      if (!active()) return;
       state.analysisResult = result;
 
       // Hide progress card smoothly
-      setTimeout(() => showProgressCard(false), 500);
+      setTimeout(() => { if (active()) showProgressCard(false); }, 500);
 
       // Render speed results
       displaySpeedResults(result, taskId);
 
     } catch (e) {
+      if (!active()) return;
       console.error('Retrieve result error:', e);
       showProgressCard(false);
       resetSpeedDisplayToError('Results could not be read');
@@ -913,7 +977,10 @@
     const speed = result.release_speed_kmh;
     const unc = result.uncertainty_kmh;
 
-    // 1. Release Speed Readout
+    // 1. Speed readout, titled by what the number refers to
+    if (el.speedTitleText) {
+      el.speedTitleText.textContent = `⚡ ${result.speed_label || 'Ball speed'}`;
+    }
     if (el.speedDisplayNumber) {
       el.speedDisplayNumber.textContent = (speed !== null && speed !== undefined) ? speed.toFixed(1) : '--.-';
     }
@@ -947,8 +1014,9 @@
         el.liveBadgeStatus.textContent = isMeasured ? 'MEASURED' : 'ESTIMATED';
         el.liveBadgeStatus.style.color = isMeasured ? '#22c55e' : '#f59e0b';
         state.liveBadgeSpeedReady = true;
-        state.releaseTimeSec = (result.release_time_sec !== null && result.release_time_sec !== undefined)
-          ? Number(result.release_time_sec) : null;
+        // Badge timing only; this is not a release time
+        const overlayTime = result.speed_overlay_time_sec;
+        state.releaseTimeSec = (overlayTime !== null && overlayTime !== undefined) ? Number(overlayTime) : null;
         updateLiveBadgeVisibility();
       } else {
         state.liveBadgeSpeedReady = false;
@@ -960,8 +1028,11 @@
     if (el.speedUncertaintyText) {
       if (unc !== null && unc !== undefined) {
         el.speedUncertaintyText.textContent = `±${unc.toFixed(1)} km/h uncertainty`;
+      } else if (speed === null || speed === undefined) {
+        el.speedUncertaintyText.textContent = result.rejection_reason
+          ? `Speed unavailable: ${result.rejection_reason}` : 'Speed unavailable';
       } else {
-        el.speedUncertaintyText.textContent = '±5.8 km/h uncertainty';
+        el.speedUncertaintyText.textContent = 'Uncertainty unavailable';
       }
     }
 
@@ -992,6 +1063,7 @@
   }
 
   function resetSpeedDisplayToCalculating() {
+    if (el.speedTitleText) el.speedTitleText.textContent = '⚡ Ball speed';
     if (el.speedDisplayNumber) el.speedDisplayNumber.textContent = '--.-';
     if (el.speedMphDisplay) el.speedMphDisplay.textContent = 'Calculating...';
     if (el.speedStatusBadge) {

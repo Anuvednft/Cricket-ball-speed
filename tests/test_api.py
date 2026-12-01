@@ -178,6 +178,8 @@ class TestAPI(unittest.TestCase):
             self.assertIn("file_name", data)
             self.assertIn("file_path", data)
             self.assertIn("metadata", data)
+            # Every upload is stored under its own name, so the test removes the file it made
+            self.addCleanup(os.remove, data["file_path"])
 
     def test_frontend_static_serving(self):
         """Tests that root HTML and static CSS/JS assets are served successfully."""

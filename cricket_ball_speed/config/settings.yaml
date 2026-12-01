@@ -21,6 +21,21 @@ video:
   optical_flow_sample_stride: 5 # Evaluate stability every N frames
   max_frame_gap_interpolate: 3 # Max missing frames to interpolate in Kalman
 
+delivery_window:
+  pre_release_sec: 1.0        # kept before the earliest probable release position
+  post_release_sec: 1.5       # kept after the latest one (ball flight)
+  min_confidence: 0.50        # below this the whole video is analysed
+  force_full_video: false     # true = always analyse every frame of the video
+
+delivery_track:                 # which candidates may be tracked as the delivered ball
+  min_speed_per_sec: 0.15       # share of the longer frame side per second
+  min_points: 5
+  start_before_release_sec: 0.30
+  start_after_release_sec: 0.60
+
+guided_search:                  # second look near the predicted ball position in missed frames
+  enabled: true
+
 tracking:
   kalman_2d_process_noise: 2.0
   kalman_2d_measurement_noise: 1.5

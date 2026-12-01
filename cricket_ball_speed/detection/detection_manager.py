@@ -15,7 +15,9 @@ import cv2
 import numpy as np
 
 from ball_processing.ball_observations import BallObservation
+from ball_processing.candidate_filter import StaticBackgroundFilter, REJECTION_REASONS, STATIC_BACKGROUND
 from .ball_detector import BallDetector
+from .tiled_inference import compute_iou
 from .bowler_detector import BowlerDetector, BowlerObservation
 from .stumps_detector import StumpsDetector, StumpsObservation
 from .pitch_detector import PitchDetector
@@ -37,7 +39,8 @@ class DetectionManager:
         stumps_detector: Optional[StumpsDetector] = None,
         pitch_detector: Optional[PitchDetector] = None,
         stumps_interval: int = 10,
-        bowler_interval: int = 1
+        bowler_interval: int = 1,
+        static_filter: Optional[StaticBackgroundFilter] = None
     ):
         self.ball_detector = ball_detector
         self.bowler_detector = bowler_detector
@@ -46,6 +49,9 @@ class DetectionManager:
         self.stumps_interval = stumps_interval
         self.bowler_interval = max(1, bowler_interval)
         self._last_bowler: Optional[BowlerObservation] = None
+        self.static_filter = static_filter or StaticBackgroundFilter()
+        self._ball_inference_ms: List[float] = []
+        self._tile_counts: List[int] = []
 
         # Structured historical stores
         self.raw_ball_observations: Dict[int, List[BallObservation]] = {}
@@ -82,8 +88,11 @@ class DetectionManager:
         merged_balls = self.ball_detector.detect(frame_bgr, frame_idx, timestamp_sec)
         raw_balls = list(self.ball_detector.last_raw_candidates)
 
-        self.merged_ball_observations[frame_idx] = merged_balls
         self.raw_ball_observations[frame_idx] = raw_balls
+        diag = self.ball_detector.last_diagnostics
+        if diag.get("frame_index") == frame_idx:
+            self._ball_inference_ms.append(diag["inference_ms"])
+            self._tile_counts.append(diag["tile_count"])
 
         # 2. Bowler candidate
         bowler_cand: Optional[BowlerObservation] = None
@@ -100,6 +109,20 @@ class DetectionManager:
                     "BowlerDetector output must have is_hand_landmark=False."
                 )
                 self.bowler_observations[frame_idx] = bowler_cand
+
+        # Static background rejection (needs the bowler box to protect a ball held in hand)
+        merged_balls, static_balls = self.static_filter.split(
+            merged_balls, frame_idx, timestamp_sec,
+            bowler_bbox=bowler_cand.bbox if bowler_cand is not None else None
+        )
+        # Mark the overlapping-tile duplicates of a static object in the raw audit trail too
+        for static in static_balls:
+            for raw in raw_balls:
+                if raw.acceptance_status != "REJECTED" and compute_iou(raw.bbox, static.bbox) > self.ball_detector.nms_iou:
+                    raw.mark_rejected(STATIC_BACKGROUND)
+
+        # Only candidates that passed every rejection stage are exposed to tracking/speed code
+        self.merged_ball_observations[frame_idx] = merged_balls
 
         # 3. Stumps candidate (periodic check for scene drift)
         stumps_cands: List[StumpsObservation] = []
@@ -132,6 +155,54 @@ class DetectionManager:
         for frame_idx in sorted(source_dict.keys()):
             all_obs.extend(source_dict[frame_idx])
         return all_obs
+
+    def get_candidate_diagnostics(self) -> Dict[str, Any]:
+        """
+        Candidate filtering audit for the JSON report. Counts refer to raw detector boxes
+        (before cross-tile NMS). "Accepted" means the box passed the filters; it does not
+        mean it was verified to be a cricket ball.
+        """
+        raw = self.get_all_ball_observations(include_raw=True)
+        by_reason = {reason: 0 for reason in REJECTION_REASONS}
+        for obs in raw:
+            if obs.acceptance_status == "REJECTED":
+                by_reason[obs.rejection_reason] = by_reason.get(obs.rejection_reason, 0) + 1
+        rejected = sum(by_reason.values())
+        det = self.ball_detector
+        ms = self._ball_inference_ms
+        return {
+            "frames_processed": len(self.raw_ball_observations),
+            "total_raw_candidates": len(raw),
+            "accepted_raw_candidates": len(raw) - rejected,
+            "rejected_raw_candidates": rejected,
+            "accepted_after_nms": sum(len(v) for v in self.merged_ball_observations.values()),
+            "rejected_by_reason": by_reason,
+            "ground_truth_verified": False,
+            "model": {
+                "path": det.model_path,
+                "framework": det._framework,
+                "classes": {str(k): v for k, v in det.all_classes.items()},
+                "target_class_ids": list(det.target_classes),
+                "device": det.device,
+                "inference_input_size": list(det.input_size),
+            },
+            "tiling": {
+                "enabled": det.use_tiling,
+                "tile_size": [det.tile_w, det.tile_h],
+                "overlap": det.tile_overlap,
+                "tiles_per_frame": max(self._tile_counts) if self._tile_counts else 0,
+            },
+            "thresholds": {
+                "candidate_confidence": det.min_candidate_conf,
+                "nms_iou": det.nms_iou,
+                "geometric": det.geometric_filter.thresholds(),
+                "static_background": self.static_filter.thresholds(),
+            },
+            "ball_inference_time": {
+                "total_sec": round(sum(ms) / 1000.0, 3),
+                "mean_ms_per_frame": round(sum(ms) / len(ms), 1) if ms else 0.0,
+            },
+        }
 
     def get_summary(self) -> Dict[str, Any]:
         """Returns statistical overview of detections across all processed frames."""

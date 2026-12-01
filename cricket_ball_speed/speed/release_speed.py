@@ -36,16 +36,25 @@ class ReleaseSpeedResult:
     elevation_deg: float = 0.0                  # Pitch angle relative to horizontal ground
     azimuth_deg: float = 0.0                    # Lateral drift/cut angle relative to pitch axis
     calculation_logs: List[str] = field(default_factory=list)
+    speed_reference: Optional[str] = None       # what instant the speed refers to
+    reference_timestamp_sec: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "speed_km_h": round(self.speed_km_h, 2),
             "speed_m_s": round(self.speed_m_s, 2),
             "uncertainty_km_h": round(self.uncertainty_km_h, 2),
-            "ci_95_km_h": [round(self.ci_95_lower_km_h, 2), round(self.ci_95_upper_km_h, 2)],
+            "ci_95_km_h": (
+                None if self.ci_95_lower_km_h is None or self.ci_95_upper_km_h is None
+                else [round(self.ci_95_lower_km_h, 2), round(self.ci_95_upper_km_h, 2)]
+            ),
             "velocity_vector_m_s": [round(float(v), 3) for v in self.velocity_vector_m_s],
             "c1_release_pos_m": [round(float(p), 3) for p in self.c1_release_pos_m],
-            "release_timestamp_sec": round(self.release_timestamp_sec, 5),
+            "release_timestamp_sec": None if self.release_timestamp_sec is None
+            else round(self.release_timestamp_sec, 5),
+            "speed_reference": self.speed_reference,
+            "reference_timestamp_sec": None if self.reference_timestamp_sec is None
+            else round(self.reference_timestamp_sec, 5),
             "elevation_deg": round(self.elevation_deg, 2),
             "azimuth_deg": round(self.azimuth_deg, 2),
             "is_valid": self.is_valid,
